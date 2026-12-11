@@ -10,14 +10,16 @@ import {
   formatDateTimeBR,
   formatDateTimeShortBR,
   spDateTimeLocal,
+  spToday,
 } from '@/app/admin/_ui/format'
 import {
   EventList,
   resolveActorEmails,
   type AdminEvent,
 } from '@/app/admin/_ui/events'
-import { JobDetail, type JobEditable } from './JobDetail'
+import { JobDetail, type JobEditable, type ValeEditable } from './JobDetail'
 import type { JobStatus } from '@/lib/domain/job-status'
+import { isVale, readVale } from '@/lib/domain/job-vale'
 import { jobStatusTag } from '@/lib/domain/job-outcome'
 import {
   NO_PARENT,
@@ -137,6 +139,33 @@ function toNum(v: number | string | null | undefined): number | null {
   if (v === null || v === undefined || v === '') return null
   const n = typeof v === 'number' ? v : Number(v)
   return Number.isNaN(n) ? null : n
+}
+
+/**
+ * Vale-presente → estado do formulário. Marca presente com dado malformado
+ * ainda abre o bloco (com o que der pra ler), para o Julio poder consertar:
+ * a action só aceita edição de vale em job que já tem a marca.
+ */
+function valeEditable(extra: Record<string, unknown> | null): ValeEditable | null {
+  if (!isVale(extra)) return null
+  const today = spToday()
+  const vale = readVale(extra)
+  if (vale) {
+    return {
+      valor: String(vale.valor),
+      validade: vale.validade,
+      presenteado: vale.presenteado,
+      today,
+    }
+  }
+  const raw = extra ?? {}
+  const asText = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v) : '')
+  return {
+    valor: asText(raw.vale_valor),
+    validade: asText(raw.vale_validade),
+    presenteado: asText(raw.vale_presenteado),
+    today,
+  }
 }
 
 function onePerson(row: JobRow): PersonJoin | null {
@@ -278,6 +307,7 @@ export default async function JobDetailPage({
     sizeCm: toNum(job.size_cm),
     scheduledAt: spDateTimeLocal(job.scheduled_at),
     session,
+    vale: valeEditable(job.extra_data),
   }
 
   const timestamps: Array<{ label: string; at: string | null }> = [

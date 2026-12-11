@@ -6,6 +6,7 @@ import { requireOperator } from '@/lib/auth/gate'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { JOB_STATUSES } from '@/lib/domain/job-status'
 import { canBeSessionHead } from '@/lib/domain/job-session'
+import { VALE_PRESENTEADO_MAX, isDateKey, isVale } from '@/lib/domain/job-vale'
 import { CADASTROS_PATH } from '@/app/admin/_ui/cadastros'
 
 /**
@@ -36,6 +37,22 @@ const sessionSchema = z.object({
   parentJobId: z.string().uuid().nullable(),
 })
 
+/**
+ * Campos do vale-presente (CRM dez/2026, item 4). Contrato em
+ * `lib/domain/job-vale.ts`; aqui só a validação de entrada.
+ */
+const valeValorSchema = z.number().positive({ message: 'O valor do vale tem que ser maior que zero.' })
+const valeValidadeSchema = z
+  .string()
+  .refine((s) => isDateKey(s), { message: 'Validade do vale inválida.' })
+const valePresenteadoSchema = z
+  .string()
+  .transform((s) => s.trim())
+  .refine((s) => s.length >= 1, { message: 'Informa para quem é o vale.' })
+  .refine((s) => s.length <= VALE_PRESENTEADO_MAX, {
+    message: `Nome de quem vai usar o vale: máximo ${VALE_PRESENTEADO_MAX} caracteres.`,
+  })
+
 const updateJobSchema = z
   .object({
     jobId: z.string().uuid(),
@@ -62,10 +79,22 @@ const updateJobSchema = z
     depositAmount: z.number().nonnegative().nullable().optional(),
     /** Sinal ficou com o estúdio. Só vale com o job cancelado e sinal > 0. */
     depositKept: z.boolean().optional(),
+    /**
+     * Edição do vale-presente. Só em job que já é vale; cada chave ausente
+     * não mexe. Não marca nem desmarca: essa porta não existe.
+     */
+    vale: z
+      .object({
+        valor: valeValorSchema.optional(),
+        validade: valeValidadeSchema.optional(),
+        presenteado: valePresenteadoSchema.optional(),
+      })
+      .optional(),
   })
   .refine(
     (v) =>
       v.status !== undefined ||
+      v.vale !== undefined ||
       v.session !== undefined ||
       v.depositAmount !== undefined ||
       v.depositKept !== undefined ||
@@ -126,7 +155,9 @@ export async function updateJob(
   const parsed = updateJobSchema.safeParse(raw)
   if (!parsed.success) {
     console.warn('[updateJob] invalid payload:', parsed.error.message)
-    return { status: 'invalid', reason: 'Dados inválidos.' }
+    // Erro de campo do vale tem mensagem própria; o resto segue genérico.
+    const valeIssue = parsed.error.issues.find((i) => i.path[0] === 'vale')
+    return { status: 'invalid', reason: valeIssue?.message ?? 'Dados inválidos.' }
   }
   const {
     jobId,
@@ -141,6 +172,7 @@ export async function updateJob(
     session,
     depositAmount,
     depositKept,
+    vale,
   } = parsed.data
 
   // undefined = não mexer; null = limpar; string = novo instante (ISO).
@@ -174,6 +206,11 @@ export async function updateJob(
     if (!current || current.deleted_at) {
       // Não existe ou está deletado: erro, nunca update silencioso.
       return { status: 'error', message: 'Job não encontrado.' }
+    }
+
+    // Vale: só edita o que já é vale. Recusa antes de qualquer escrita.
+    if (vale !== undefined && !isVale(current.extra_data)) {
+      return { status: 'invalid', reason: 'Este job não é um vale-presente.' }
     }
 
     // Sinal (item 3). Valida sobre o estado RESULTANTE, não sobre o payload: o
@@ -214,6 +251,9 @@ export async function updateJob(
     const update: Record<string, unknown> = {}
     const changed: Record<string, unknown> = {}
     const from: Record<string, unknown> = {}
+    // `extra_data` pode ser tocado por mais de um bloco (remarcação, vale) no
+    // mesmo UPDATE: cada um mescla sobre o que o anterior deixou.
+    let nextExtra: Record<string, unknown> | null = null
 
     if (plan) {
       for (const col of SESSION_COLUMNS) {
@@ -277,9 +317,32 @@ export async function updateJob(
         // Objeto inteiro preservado: `submission_id` tem índice único e as
         // chaves de backfill são rastro de origem. Só `reschedules` muda.
         const history: unknown[] = Array.isArray(prior) ? prior : []
-        update.extra_data = { ...extra, reschedules: [...history, entry] }
+        nextExtra = { ...(nextExtra ?? extra), reschedules: [...history, entry] }
       }
     }
+
+    // Vale-presente (item 4). Merge nas quatro chaves; o resto do objeto
+    // (`submission_id`, `reschedules`, backfill) passa intacto. `quoted_price`
+    // e `final_price` não acompanham: o valor do vale é o que foi vendido,
+    // não o que será cobrado.
+    if (vale !== undefined) {
+      // `isVale` acima já garantiu objeto com `vale: true`.
+      const extra = (nextExtra ?? current.extra_data) as Record<string, unknown>
+      const valeNext: Record<string, unknown> = {}
+      const pairs: Array<[string, unknown]> = [
+        ['vale_valor', vale.valor],
+        ['vale_validade', vale.validade],
+        ['vale_presenteado', vale.presenteado],
+      ]
+      for (const [key, value] of pairs) {
+        if (value === undefined || value === extra[key]) continue
+        valeNext[key] = value
+        changed[key] = value
+        from[key] = extra[key] ?? null
+      }
+      if (Object.keys(valeNext).length > 0) nextExtra = { ...extra, ...valeNext }
+    }
+    if (nextExtra) update.extra_data = nextExtra
 
     if (
       quotedPrice !== undefined &&
@@ -418,6 +481,10 @@ export async function updateJob(
       revalidatePath(`/admin/people/${current.person_id}`)
       revalidatePath(CADASTROS_PATH)
     }
+    if (vale !== undefined && 'extra_data' in update) {
+      // A ficha mostra valor e presenteado na lista de jobs.
+      revalidatePath(`/admin/people/${current.person_id}`)
+    }
     if (head || SESSION_COLUMNS.some((c) => c in update)) {
       // O rótulo "de Y" e o bloco Projeto aparecem em todas as sessões do
       // projeto (cabeça, irmãs, o pai antigo de quem se desligou), na ficha e
@@ -492,6 +559,18 @@ const createJobSchema = z.object({
     .optional(),
   /** Sessão X de Y. Ausente → o job nasce sessão única (três colunas nulas). */
   session: sessionSchema.optional(),
+  /**
+   * Vale-presente vendido e pago (item 4). Presente → o job nasce
+   * `confirmed`, sem data, com `quoted_price` = valor e as quatro chaves em
+   * `extra_data`. Não convive com data, sinal, preço orçado nem sessão.
+   */
+  vale: z
+    .object({
+      valor: valeValorSchema,
+      validade: valeValidadeSchema,
+      presenteado: valePresenteadoSchema,
+    })
+    .optional(),
 })
 
 export type CreateJobInput = z.input<typeof createJobSchema>
@@ -541,7 +620,24 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
     serviceType,
     artist,
     session,
+    vale,
   } = parsed.data
+
+  // Vale não leva data, sinal, orçado nem sessão: o valor do vale É o orçado,
+  // e a data é do presenteado, depois. Recusa em vez de ignorar em silêncio.
+  if (
+    vale &&
+    ((scheduledAt != null && scheduledAt !== '') ||
+      sessionAgreed === true ||
+      quotedPrice != null ||
+      depositAmount != null ||
+      session !== undefined)
+  ) {
+    return {
+      status: 'invalid',
+      reason: 'Vale-presente não leva data, sinal nem sessão na criação.',
+    }
+  }
 
   let scheduledISO: string | null = null
   if (scheduledAt) {
@@ -554,7 +650,10 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
   // Derivação do status. Sem data não há sessão combinada — o checkbox sozinho
   // não confirma nada, e o client já o desabilita nesse caso.
   const confirmed = scheduledISO !== null && sessionAgreed === true
-  const status = confirmed ? 'confirmed' : 'quoted'
+  // Vale pago nasce confirmado sem data (o `v_person_operational_status` já
+  // lê isso como "agendar").
+  const status = vale || confirmed ? 'confirmed' : 'quoted'
+  const effectiveQuoted = vale ? vale.valor : (quotedPrice ?? null)
 
   try {
     const admin = createAdminClient()
@@ -601,7 +700,7 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
       body_region: bodyRegion ?? null,
       style: style ?? null,
       size_cm: sizeCm ?? null,
-      quoted_price: quotedPrice ?? null,
+      quoted_price: effectiveQuoted,
       deposit_amount: depositAmount ?? null,
       scheduled_at: scheduledISO,
       // Colunas NOT NULL com default no banco: manda explícito o que a tela
@@ -610,8 +709,18 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
       artist: artist ?? 'julio',
       ...sessionCols,
     }
-    if (quotedPrice != null) insert.quoted_at = now
-    if (confirmed) insert.confirmed_at = now
+    if (effectiveQuoted != null) insert.quoted_at = now
+    if (status === 'confirmed') insert.confirmed_at = now
+    // Job comum não leva nenhuma chave `vale*`: `extra_data` fica com o
+    // default do banco.
+    if (vale) {
+      insert.extra_data = {
+        vale: true,
+        vale_valor: vale.valor,
+        vale_validade: vale.validade,
+        vale_presenteado: vale.presenteado,
+      }
+    }
 
     const { data: created, error: writeErr } = await admin
       .from('jobs')
@@ -653,7 +762,7 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
           service_type: serviceType ?? 'tattoo',
           artist: artist ?? 'julio',
           scheduled_at: scheduledISO,
-          quoted_price: quotedPrice ?? null,
+          quoted_price: effectiveQuoted,
           deposit_amount: depositAmount ?? null,
           deposit_kept: false,
           body_region: bodyRegion ?? null,
@@ -661,6 +770,15 @@ export async function createJob(raw: CreateJobInput): Promise<CreateJobResult> {
           size_cm: sizeCm ?? null,
           description: description ?? null,
           ...sessionCols,
+          ...(vale
+            ? {
+                vale: {
+                  valor: vale.valor,
+                  validade: vale.validade,
+                  presenteado: vale.presenteado,
+                },
+              }
+            : {}),
         },
         session_agreed: confirmed,
       },

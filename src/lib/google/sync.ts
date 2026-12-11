@@ -27,7 +27,11 @@ import {
  * 1. **Google vence** nos campos dele (título, descrição, horários, status,
  *    criador). Sem merge, sem conflito, sem cerimônia.
  * 2. **O CRM vence no que é dele.** `origin` é imutável; `person_id` e
- *    `match_source` só o matcher preenche, e só quando estão nulos; `artist`,
+ *    `match_source` só o matcher preenche, e só quando estão nulos (inclusive
+ *    no passe de revínculo do fim da rodada, que reavalia eventos antigos sem
+ *    pessoa cujo telefone passou a existir no CRM depois, e escreve com
+ *    `person_id is null` no WHERE pra nunca atropelar um vínculo manual feito
+ *    entre a leitura e a escrita); `artist`,
  *    `category` e `service_type` só são recomputados quando a flag `*_manual`
  *    correspondente é falsa. Rodar o sync não pode desfazer o trabalho do
  *    Julio na bandeja e no drawer.
@@ -55,6 +59,11 @@ export type SyncCounts = {
   cancelados: number
   /** Dos eventos tocados, quantos seguem sem pessoa vinculada. */
   sem_vinculo: number
+  /**
+   * Eventos NÃO tocados nesta rodada que o passe de revínculo vinculou (em
+   * dry-run: que vincularia). Ver `relinkOrphans`.
+   */
+  revinculados: number
 }
 
 export type SyncResult =
@@ -289,6 +298,7 @@ export async function syncCalendar(opts: SyncOptions = {}): Promise<SyncResult> 
       atualizados: 0,
       cancelados: 0,
       sem_vinculo: 0,
+      revinculados: 0,
     }
     const parser: Record<string, number> = {}
     const serviceTypes: Record<string, number> = {}
@@ -403,10 +413,25 @@ export async function syncCalendar(opts: SyncOptions = {}): Promise<SyncResult> 
       }
     }
 
+    /* 7. Revínculo dos órfãos que esta rodada não trouxe. Roda DEPOIS do
+       carimbo de propósito: o sync principal já terminou e o `sync_token` já
+       está gravado, então nada que falhe aqui desfaz a rodada. */
+    try {
+      counts.revinculados = await relinkOrphans(admin, {
+        sourceId: source.id,
+        touched: new Set(externalIds),
+        dryRun,
+        tag,
+      })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'erro desconhecido'
+      console.error(`${tag} passe de revínculo falhou (sync segue):`, msg)
+    }
+
     console.info(
       `${tag} ${counts.criados} novos · ${counts.atualizados} atualizados · ` +
         `${counts.cancelados} cancelados · ${counts.sem_vinculo} sem vínculo · ` +
-        `${matched} casados por telefone · tipo ` +
+        `${matched} casados por telefone · ${counts.revinculados} revinculados · tipo ` +
         Object.entries(serviceTypes)
           .map(([k, v]) => `${k}:${v}`)
           .join(' ')
@@ -512,6 +537,115 @@ async function loadPeopleByPhone(
   }
 
   return map
+}
+
+/** Tamanho de página da varredura de órfãos (o PostgREST corta em 1000 por padrão). */
+const ORPHAN_PAGE = 1000
+
+/**
+ * Passe de revínculo (fim da rodada). O matcher do passo 4 só enxerga o que o
+ * Google devolveu agora; um evento que chegou com telefone ANTES de a pessoa
+ * existir no CRM (o caso normal do piercing: marca o horário, a anamnese vem
+ * depois) ficaria órfão pra sempre, porque o sync incremental não o traz de
+ * novo. Este passe reavalia esses órfãos com a MESMA regra (§9.1), reusando
+ * `extractPhones` e `loadPeopleByPhone`.
+ *
+ * Alvo: linhas da fonte com `person_id` nulo, `status='confirmed'`,
+ * `description` não nula, `starts_at` a partir do início da janela cheia, e
+ * que esta rodada NÃO tocou (essas o matcher normal já avaliou).
+ *
+ * Escrita: só `person_id` + `match_source='phone'`, com `person_id is null`
+ * no WHERE — se o Julio vinculou à mão entre a leitura e a escrita, o manual
+ * vence (§6). Em `dryRun` computa, loga o que vincularia e não escreve.
+ *
+ * Devolve quantos vinculou (dry-run: quantos vincularia). Erro de leitura ou
+ * escrita lança; quem chama registra e segue.
+ */
+async function relinkOrphans(
+  admin: Admin,
+  opts: { sourceId: string; touched: Set<string>; dryRun: boolean; tag: string }
+): Promise<number> {
+  const { sourceId, touched, dryRun, tag } = opts
+  const windowStart = fullWindow().timeMin
+
+  /* Órfãos candidatos: 1 telefone distinto e válido na descrição. */
+  const phoneByEvent = new Map<string, { externalId: string; phone: string }>()
+  for (let from = 0; ; from += ORPHAN_PAGE) {
+    const { data, error } = await admin
+      .from('calendar_events')
+      .select('id, external_id, description')
+      .eq('source_id', sourceId)
+      .is('person_id', null)
+      .eq('status', 'confirmed')
+      .not('description', 'is', null)
+      .gte('starts_at', windowStart)
+      .order('id', { ascending: true })
+      .range(from, from + ORPHAN_PAGE - 1)
+
+    if (error) throw new Error(`leitura de órfãos falhou: ${error.message}`)
+    const page = (data ?? []) as Array<{
+      id: string
+      external_id: string
+      description: string | null
+    }>
+    for (const row of page) {
+      if (touched.has(row.external_id)) continue
+      const phones = extractPhones(row.description)
+      // 0 ou 2+ telefones distintos: ambiguidade é humano, não vincula.
+      if (phones.length !== 1) continue
+      phoneByEvent.set(row.id, { externalId: row.external_id, phone: phones[0] })
+    }
+    if (page.length < ORPHAN_PAGE) break
+  }
+
+  if (phoneByEvent.size === 0) {
+    console.info(`${tag} revínculo: 0 órfãos com telefone único`)
+    return 0
+  }
+
+  const allPhones = new Set([...phoneByEvent.values()].map((v) => v.phone))
+  const peopleByPhone = await loadPeopleByPhone(admin, [...allPhones])
+
+  /* Agrupa por pessoa: um UPDATE com `in(id)` por pessoa (em fatias de CHUNK). */
+  const idsByPerson = new Map<string, string[]>()
+  for (const [eventId, { externalId, phone }] of phoneByEvent) {
+    const personId = peopleByPhone.get(phone)
+    if (!personId) continue
+    const list = idsByPerson.get(personId) ?? []
+    list.push(eventId)
+    idsByPerson.set(personId, list)
+    if (dryRun) {
+      console.info(`${tag} revínculo: vincularia evento ${externalId} → pessoa ${personId}`)
+    }
+  }
+
+  const candidates = [...idsByPerson.values()].reduce((n, ids) => n + ids.length, 0)
+  if (dryRun) {
+    console.info(`${tag} revínculo: ${candidates} vinculariam (nada escrito)`)
+    return candidates
+  }
+
+  let linked = 0
+  for (const [personId, ids] of idsByPerson) {
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const { data, error } = await admin
+        .from('calendar_events')
+        .update({ person_id: personId, match_source: 'phone' })
+        .in('id', ids.slice(i, i + CHUNK))
+        // Guarda de corrida: vínculo manual feito no meio do caminho vence.
+        .is('person_id', null)
+        .select('id')
+
+      if (error) throw new Error(`escrita do revínculo falhou: ${error.message}`)
+      linked += (data ?? []).length
+    }
+  }
+
+  console.info(
+    `${tag} revínculo: ${linked} vinculados por telefone` +
+      (linked < candidates ? ` (${candidates - linked} já vinculados no meio do caminho)` : '')
+  )
+  return linked
 }
 
 /** Upsert por `(source_id, external_id)` — a UNIQUE que torna a rodada idempotente. */

@@ -131,6 +131,8 @@ declare
   v_clinical      jsonb;
   v_locks         jsonb;
   v_incoming_extra jsonb;
+  v_service_type  text;
+  v_artist        text;
 begin
   -- ── validações ────────────────────────────────────────────────────
   v_phone := payload->>'phone';
@@ -152,6 +154,15 @@ begin
   if extract(year from age(current_date, v_birth_date)) < 18 then
     raise exception 'minor_not_allowed';
   end if;
+
+  -- ── serviço e artista do job (dez/2026) ──────────────────────────
+  -- Ausentes no payload = caso majoritário (tattoo/julio), mesmo default das
+  -- colunas (Decisão #034). Payload antigo segue funcionando sem mudança.
+  v_service_type := coalesce(nullif(trim(payload->>'service_type'), ''), 'tattoo');
+  if v_service_type not in ('tattoo', 'piercing') then
+    raise exception 'invalid_service_type';
+  end if;
+  v_artist := lower(coalesce(nullif(trim(payload->>'artist'), ''), 'julio'));
 
   -- ── LER LOCKS EXISTENTES ─────────────────────────────────────────
   select coalesce(extra_data->'admin_locks', '{}'::jsonb)
@@ -205,10 +216,12 @@ begin
   returning id into v_person_id;
 
   -- ── job (idempotente via submission_id) ───────────────────────────
-  insert into public.jobs (person_id, body_region, extra_data)
+  insert into public.jobs (person_id, body_region, service_type, artist, extra_data)
   values (
     v_person_id,
     nullif(trim(coalesce(payload->>'body_region', '')), ''),
+    v_service_type,
+    v_artist,
     jsonb_build_object('submission_id', v_submission_id, 'created_by', 'form_anamnese')
   )
   on conflict ((extra_data ->> 'submission_id'))
@@ -289,7 +302,9 @@ begin
     coalesce(payload->>'source', 'form_anamnese'),
     jsonb_build_object(
       'mode', coalesce(payload->>'mode', 'unknown'),
-      'locked_fields_ignored', (select array_agg(k) from jsonb_object_keys(v_locks) k)
+      'locked_fields_ignored', (select array_agg(k) from jsonb_object_keys(v_locks) k),
+      'service_type', v_service_type,
+      'artist', v_artist
     )
   );
 

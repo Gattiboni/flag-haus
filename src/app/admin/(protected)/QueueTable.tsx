@@ -11,7 +11,23 @@ import {
   outcomeToJob,
   type JobOutcome,
 } from '@/lib/domain/job-outcome'
-import { Button, Input, Select } from '@/components/ui'
+import { Badge, Button, Input, Select } from '@/components/ui'
+
+/**
+ * Vale-presente da linha (item 4), já formatado pelo server. Sem edição
+ * inline: os campos do vale se editam no detalhe do job.
+ */
+export type QueueVale = {
+  /** Quem vai usar. '' se o dado do vale veio malformado. */
+  presenteado: string
+  /** Valor do vale em BRL. '' se malformado. */
+  valorLabel: string
+  /** "até 31/01/2027". '' fora de "Vales em aberto". */
+  validadeLabel: string
+  /** "vence em 12 dias" / "vencido há 3 dias". '' fora de "Vales em aberto". */
+  situacaoLabel: string
+  vencido: boolean
+}
 
 export type QueueJob = {
   id: string
@@ -28,6 +44,8 @@ export type QueueJob = {
   status: JobStatus
   finalPrice: number | null // cru, pro input
   depositAmount: number | null // cru, pro input de "Sinal perdido"
+  /** Vale-presente; null para job comum. */
+  vale: QueueVale | null
 }
 
 // Grid compartilhado entre cabeçalho e linhas pra manter as colunas alinhadas.
@@ -158,6 +176,29 @@ function QueueRow({ job }: { job: QueueJob }) {
             vazia em três das quatro seções custaria largura em todas elas.
             Renderiza onde existir — job com data ainda não confirmada também é
             compromisso marcado. */}
+        {/* Vale colado no cliente, como a data: quem compra é o cliente da
+            linha, quem usa é o presenteado. O valor do vale aparece aqui
+            mesmo com "Orçado" ao lado: os dois nascem iguais, mas o orçado
+            pode ser editado depois e o vale vendido não muda com ele. */}
+        {job.vale && (
+          <div className="fh-micro flex flex-wrap items-center gap-fh-1 mt-fh-1">
+            <Badge variant="neutral">Vale</Badge>
+            {job.vale.presenteado && (
+              <span className="truncate">para {job.vale.presenteado}</span>
+            )}
+            {job.vale.valorLabel && (
+              <span className="fh-tnum whitespace-nowrap">· {job.vale.valorLabel}</span>
+            )}
+          </div>
+        )}
+        {job.vale?.situacaoLabel && (
+          <div className="fh-micro fh-tnum flex flex-wrap items-center gap-fh-1 mt-fh-1">
+            <span>{job.vale.validadeLabel}</span>
+            <Badge variant={job.vale.vencido ? 'critical' : 'warning'}>
+              {job.vale.situacaoLabel}
+            </Badge>
+          </div>
+        )}
         {job.scheduledLabel && (
           <div className="fh-micro fh-tnum flex items-center gap-fh-1">
             <CalendarCheck size={14} strokeWidth={1.5} aria-hidden="true" />

@@ -25,6 +25,7 @@ import { PersonDelete } from './PersonDelete'
 import { NewJob } from './NewJob'
 import type { JobStatus } from '@/lib/domain/job-status'
 import { jobStatusTag } from '@/lib/domain/job-outcome'
+import { isVale, readVale } from '@/lib/domain/job-vale'
 import {
   canBeSessionHead,
   sessionHeadOptionLabel,
@@ -88,6 +89,7 @@ type JobRow = {
   session_number: number | null
   session_total: number | null
   parent_job_id: string | null
+  extra_data: unknown
 }
 
 type ConsentRow = {
@@ -157,7 +159,7 @@ export default async function PersonDetailPage({
       admin
         .from('jobs')
         .select(
-          'id, status, service_type, artist, body_region, description, quoted_price, final_price, scheduled_at, created_at, session_number, session_total, parent_job_id, deposit_amount, deposit_kept'
+          'id, status, service_type, artist, body_region, description, quoted_price, final_price, scheduled_at, created_at, session_number, session_total, parent_job_id, deposit_amount, deposit_kept, extra_data'
         )
         .eq('person_id', id)
         .is('deleted_at', null)
@@ -397,9 +399,13 @@ function JobList({
   return (
     <ul className="flex flex-col">
       {jobs.map((j) => {
-        const price = j.final_price ?? j.quoted_price
         const session = sessionLabels.get(j.id)
         const tag = jobStatusTag(j.status, j.deposit_kept)
+        // Sinal perdido: o job não rendeu o orçado — o valor que conta é o
+        // sinal, já ao lado do status. À direita fica "—".
+        const price = tag.depositLost ? null : (j.final_price ?? j.quoted_price)
+        const marcadoVale = isVale(j.extra_data)
+        const vale = marcadoVale ? readVale(j.extra_data) : null
         return (
           <li key={j.id} className="border-b border-fh-subtle py-fh-3">
             <Link
@@ -428,6 +434,19 @@ function JobList({
                 {SERVICE_TYPE_LABELS[j.service_type] ?? j.service_type ?? '—'} ·{' '}
                 {capitalize(j.artist)}
               </div>
+              {/* Vale (item 4) em linha própria pelo mesmo motivo: a 390px
+                  não cabe na linha do status. O job é de quem comprou; o
+                  presenteado é só o nome. */}
+              {marcadoVale && (
+                <div className="fh-micro flex flex-wrap items-center gap-fh-2 mt-fh-1">
+                  <Badge variant="neutral">Vale</Badge>
+                  {vale && (
+                    <span className="fh-tnum">
+                      {formatBRL(vale.valor)} · para {vale.presenteado}
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="flex items-baseline justify-between gap-fh-3 mt-fh-1">
                 <span className="fh-micro truncate">
                   {session && (

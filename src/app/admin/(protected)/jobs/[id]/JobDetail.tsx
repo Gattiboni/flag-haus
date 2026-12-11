@@ -10,13 +10,19 @@ import {
   outcomeToJob,
   type JobOutcome,
 } from '@/lib/domain/job-outcome'
-import { Button, Input, Select, Textarea } from '@/components/ui'
+import { Badge, Button, Input, Select, Textarea } from '@/components/ui'
 import {
   sessionFormKey,
   sessionFromForm,
   type SessionFormState,
   type SessionHeadOption,
 } from '@/lib/domain/job-session'
+import {
+  VALE_PRESENTEADO_MAX,
+  isDateKey,
+  valeValidadeLabel,
+  valeValidadeSituacao,
+} from '@/lib/domain/job-vale'
 // Mesmo bloco do Novo job: um formulário de sessão só, para os dois lugares.
 import { SessionFields } from '../../people/[id]/NewJob'
 
@@ -25,6 +31,18 @@ import { SessionFields } from '../../people/[id]/NewJob'
  * de baseline por campo, botão Salvar só aparece quando algo mudou, salva tudo
  * numa chamada. O servidor decide carimbos e auditoria.
  */
+
+/**
+ * Vale-presente (item 4) como o formulário o edita: texto cru dos inputs.
+ * `today` vem do server ("YYYY-MM-DD" em São Paulo) para a situação da
+ * validade não depender do relógio do navegador nem divergir na hidratação.
+ */
+export type ValeEditable = {
+  valor: string
+  validade: string
+  presenteado: string
+  today: string
+}
 
 export type JobEditable = {
   status: JobStatus
@@ -41,6 +59,8 @@ export type JobEditable = {
   scheduledAt: string
   /** Sessão X de Y. Para filha, `total` já vem com o Y da cabeça. */
   session: SessionFormState
+  /** Só em job que já é vale; null para job comum (o bloco nem aparece). */
+  vale: ValeEditable | null
 }
 
 function numToStr(n: number | null): string {
@@ -81,6 +101,10 @@ export function JobDetail({
   const [sizeCm, setSizeCm] = useState(numToStr(initial.sizeCm))
   const [scheduledAt, setScheduledAt] = useState(initial.scheduledAt)
   const [session, setSession] = useState(initial.session)
+  const [valeValor, setValeValor] = useState(initial.vale?.valor ?? '')
+  const [valeValidade, setValeValidade] = useState(initial.vale?.validade ?? '')
+  const [valePresenteado, setValePresenteado] = useState(initial.vale?.presenteado ?? '')
+  const isVale = initial.vale !== null
 
   // Baseline = último valor salvo. Após salvar, vira o novo atual.
   const [base, setBase] = useState({
@@ -94,6 +118,9 @@ export function JobDetail({
     sizeCm: numToStr(initial.sizeCm),
     scheduledAt: initial.scheduledAt,
     session: initial.session,
+    valeValor: initial.vale?.valor ?? '',
+    valeValidade: initial.vale?.validade ?? '',
+    valePresenteado: initial.vale?.presenteado ?? '',
   })
 
   const [error, setError] = useState<string | null>(null)
@@ -109,7 +136,11 @@ export function JobDetail({
     style.trim() !== base.style.trim() ||
     sizeCm.trim() !== base.sizeCm.trim() ||
     scheduledAt !== base.scheduledAt ||
-    sessionFormKey(session) !== sessionFormKey(base.session)
+    sessionFormKey(session) !== sessionFormKey(base.session) ||
+    (isVale &&
+      (valeValor.trim() !== base.valeValor.trim() ||
+        valeValidade !== base.valeValidade ||
+        valePresenteado.trim() !== base.valePresenteado.trim()))
 
   function handleSave() {
     if (!dirty || saving) return
@@ -170,6 +201,26 @@ export function JobDetail({
       }
     }
 
+    // Vale: só as chaves que mudaram. Mexer no valor não toca orçado nem
+    // final — a action também não.
+    if (isVale) {
+      const vale: NonNullable<UpdateJobInput['vale']> = {}
+      if (valeValor.trim() !== base.valeValor.trim()) {
+        const p = parseNum(valeValor, true)
+        if (!p.ok || p.value === null) return setError('O valor do vale tem que ser maior que zero.')
+        vale.valor = p.value
+      }
+      if (valeValidade !== base.valeValidade) {
+        if (!isDateKey(valeValidade)) return setError('Validade do vale inválida.')
+        vale.validade = valeValidade
+      }
+      if (valePresenteado.trim() !== base.valePresenteado.trim()) {
+        if (!valePresenteado.trim()) return setError('Informa para quem é o vale.')
+        vale.presenteado = valePresenteado
+      }
+      if (Object.keys(vale).length > 0) payload.vale = vale
+    }
+
     startSaving(async () => {
       const res = await updateJob(payload)
       if (res.status === 'ok') {
@@ -184,6 +235,9 @@ export function JobDetail({
           sizeCm: sizeCm.trim(),
           scheduledAt,
           session,
+          valeValor: valeValor.trim(),
+          valeValidade,
+          valePresenteado: valePresenteado.trim(),
         })
         setError(null)
       } else {
@@ -205,6 +259,20 @@ export function JobDetail({
         onChange={(e) => setOutcome(e.target.value as JobOutcome)}
         options={JOB_OUTCOME_OPTIONS}
       />
+
+      {isVale && (
+        <ValeBlock
+          valor={valeValor}
+          validade={valeValidade}
+          presenteado={valePresenteado}
+          today={initial.vale?.today ?? ''}
+          hasDate={scheduledAt !== ''}
+          disabled={saving}
+          onValor={setValeValor}
+          onValidade={setValeValidade}
+          onPresenteado={setValePresenteado}
+        />
+      )}
 
       <Input
         label="Data da sessão"
@@ -313,6 +381,84 @@ export function JobDetail({
           )}
         </div>
       )}
+    </div>
+  )
+}
+
+/**
+ * Bloco "Vale-presente" do detalhe. Mesmo Salvar do resto do job. A situação
+ * da validade fica no helper do campo; sem data de sessão, o vale está em
+ * "Vales em aberto" no Funil — pôr a data é o que o tira de lá.
+ */
+function ValeBlock({
+  valor,
+  validade,
+  presenteado,
+  today,
+  hasDate,
+  disabled,
+  onValor,
+  onValidade,
+  onPresenteado,
+}: {
+  valor: string
+  validade: string
+  presenteado: string
+  today: string
+  hasDate: boolean
+  disabled?: boolean
+  onValor: (v: string) => void
+  onValidade: (v: string) => void
+  onPresenteado: (v: string) => void
+}) {
+  const situacao = valeValidadeSituacao(validade, today || undefined)
+  return (
+    <div className="flex flex-col gap-fh-4 border-y border-fh-subtle py-fh-4">
+      <div>
+        <h3 className="fh-eyebrow">Vale-presente</h3>
+        <p className="fh-micro">
+          {hasDate
+            ? 'Com data de sessão: segue o fluxo normal do job.'
+            : 'Sem data: está em "Vales em aberto". Pôr a data da sessão tira daí.'}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-fh-4">
+        <Input
+          label="Valor do vale"
+          prefix="R$"
+          type="text"
+          inputMode="decimal"
+          placeholder="—"
+          value={valor}
+          disabled={disabled}
+          onChange={(e) => onValor(e.target.value)}
+        />
+        <Input
+          label="Válido até"
+          type="date"
+          value={validade}
+          disabled={disabled}
+          helperText={
+            situacao ? (
+              <Badge variant={situacao.vencido ? 'critical' : 'warning'}>
+                {valeValidadeLabel(situacao)}
+              </Badge>
+            ) : undefined
+          }
+          onChange={(e) => onValidade(e.target.value)}
+        />
+      </div>
+
+      <Input
+        label="Para quem é"
+        type="text"
+        placeholder="Nome de quem vai usar"
+        maxLength={VALE_PRESENTEADO_MAX}
+        value={presenteado}
+        disabled={disabled}
+        onChange={(e) => onPresenteado(e.target.value)}
+      />
     </div>
   )
 }

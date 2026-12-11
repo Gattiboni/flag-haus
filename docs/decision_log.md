@@ -1932,4 +1932,100 @@ de receita).
 
 ---
 
+## Decision #042 — 2026-12-11
+
+### Vale-presente é job confirmado sem data, com os dados em `extra_data`
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** Produto de Natal: R$ 300 / 500 / 800, válido até 31/01/2027,
+entregue em PDF pelo WhatsApp. Um vale pago não tinha onde morar no CRM, e a
+frente de dezembro proíbe status novo em `jobs.status`.
+
+**Decisão.** (1) **Vale vendido e pago = job `confirmed` com `scheduled_at`
+nulo**; a view de status operacional já devolve `agendar` para esse estado,
+sem mudança. (2) **Quatro chaves em `jobs.extra_data`** (`vale`, `vale_valor`,
+`vale_validade`, `vale_presenteado`), mesmo critério do "staging JSONB":
+produto sazonal, poucas linhas, promove a coluna quando virar consulta
+frequente. (3) **O job fica em quem comprou**; o presenteado é só o nome. (4)
+`quoted_price` nasce igual ao valor; `final_price` segue sendo o total pago na
+baixa; nada soma os dois. (5) "Vale em aberto" é derivado (confirmado + marca +
+sem data), não gravado. (6) Não existe caminho para transformar job comum em
+vale nem para remover a marca. (7) Receita do vale conta no mês da sessão
+(Decisão #039). (8) `deposit_amount` não é usado para vale (Decisão #041).
+
+**Alternativas descartadas.** Tabela `vouchers` (estrutura nova para um punhado
+de linhas por ano; reavaliar se vale virar produto permanente com saldo
+parcial); colunas dedicadas (schema para dado sazonal); status próprio
+(proibido na frente e desnecessário); job no nome do presenteado (ele ainda
+não existe no CRM na hora da venda).
+
+---
+
+## Decision #043 — 2026-12-11
+
+### Anamnese por serviço: um formulário, dois ramos, termo próprio de piercing
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** O `/antes-da-sessao` falava só de tatuagem, inclusive no termo
+congelado, e a RPC criava todo job como `tattoo`/`julio`. Para medir a campanha
+de Piercing é preciso que o cliente da Lethicia entre com origem e job já
+classificado. O controlador dos dados é a Flag Haus; ela atende dentro do
+estúdio.
+
+**Decisão.** (1) **Mesmo wizard, com tela de escolha e ramo de texto**; o link
+`?servico=piercing` pula a escolha. Nenhum campo novo em `clinical_records`
+nem chave nova em `extra_data`: os critérios dela viraram texto das perguntas
+existentes. (2) **Termo de piercing é documento congelado próprio**
+(`anamnese-piercing-v1-2026-12`), com os cinco textos; o de tatuagem
+(`anamnese-v1-2026-07`) não muda uma vírgula. A versão gravada é a do ramo em
+que o aceite foi coletado. (3) **Canal para pedidos sobre dados é o WhatsApp da
+Flag Haus**; o número da Lethicia aparece só como contato do dia a dia. (4)
+**Imagem:** o texto de piercing avisa que parte do rosto pode aparecer e cobre
+os perfis dela e os do estúdio; "sim" dado em outra versão não vale. (5)
+**A RPC `submit_anamnese` passa a receber `service_type` e `artist`**, com os
+defaults da Decisão #034. Emenda à #035 ("RPC intocável"): aquela regra vale
+para dado que cabe no merge de `extra_data`; coluna do job criado dentro da
+transação só se grava dentro dela. (6) **O artista é derivado no servidor**
+pelo mapa de `lib/domain/service.ts`, nunca vem do client. (7) Ponto de
+extensão nomeado e não implementado: guest por link.
+
+**Alternativas descartadas.** Formulário e rota separados para piercing (dois
+wizards de 30 passos para manter em sincronia); reaproveitar o termo de
+tatuagem trocando palavras em runtime (destrói a prova de qual texto foi
+aceito); atualizar o job depois da RPC, na action (duas escritas não atômicas
+onde hoje há uma transação); perguntas novas com campo próprio (schema clínico
+novo sem volume que justifique; reavaliar com uso real).
+
+---
+
+## Decision #044 — 2026-12-11
+
+### O matcher reavalia eventos órfãos a cada sincronização
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** Pelo contrato do calendário (§8.3 e §9.1, Decisão #036) o matcher
+rodava só nos eventos que o Google devolvia na rodada. Evento que chegava com
+telefone antes de a pessoa existir no CRM ficava sem vínculo para sempre. No
+fluxo de piercing isso é a regra: o horário é marcado primeiro, a anamnese vem
+depois. Havia um caso real parado desde 06/11.
+
+**Decisão.** (1) **Passe de revínculo ao fim de cada sync**: eventos do espelho
+sem pessoa, confirmados, com descrição, dentro da janela de 90 dias para trás
+em diante, e não tocados na rodada. (2) **Mesma regra de match** do contrato
+§9.1 (um telefone, match único); ambiguidade continua indo para a bandeja. (3)
+Escrita com `person_id is null` na condição: manual vence, sempre. (4) Falha do
+passe não derruba o sync nem o `sync_token`. (5) O casamento por nome segue
+descartado (contrato §13c): a ponte é o telefone na descrição, hábito já
+documentado no manual da agenda.
+
+**Alternativas descartadas.** Disparar o match na criação da pessoa (três
+pontos de entrada para instrumentar e a agenda dependente dos formulários);
+casar por nome no título (confunde cliente com guest e homônimos); forçar sync
+cheio periódico (relê a agenda inteira para resolver um subconjunto pequeno).
+
+---
+
 _(Novas entradas devem seguir este mesmo formato.)_

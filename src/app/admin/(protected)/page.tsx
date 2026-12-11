@@ -1,16 +1,25 @@
 import { requireOperator } from '@/lib/auth/gate'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { formatBRL, formatPhoneBR, formatRelativeTime } from '@/lib/format'
-import { formatDateTimeShortBR } from '@/app/admin/_ui/format'
-import { QueueTable, type QueueJob } from './QueueTable'
+import { formatDateBR, formatDateTimeShortBR, spToday } from '@/app/admin/_ui/format'
+import { QueueTable, type QueueJob, type QueueVale } from './QueueTable'
 import type { JobStatus } from '@/lib/domain/job-status'
 import { sessionShortLabel } from '@/lib/domain/job-session'
+import {
+  isVale,
+  isValeAberto,
+  readVale,
+  valeValidadeLabel,
+  valeValidadeSituacao,
+} from '@/lib/domain/job-vale'
 import { Alert, Badge, Card, CardHeader } from '@/components/ui'
 
 /**
  * Home do admin = a FILA (#4b). Não é dashboard: é o que precisa da mão do
  * Julio hoje, em ordem de urgência. Uma query só (service_role, atrás do gate),
- * agrupada em memória em quatro seções.
+ * agrupada em memória em cinco seções. "Vales em aberto" (item 4) são jobs
+ * `confirmed` sem data marcados como vale-presente: saem de "Aguardando
+ * sessão" até o presenteado marcar.
  *
  * A distinção que quebra código descuidado: `quoted` não significa "sem preço".
  * Quem separa "ainda não orçei" de "orçei e o cliente sumiu" é o quoted_price,
@@ -46,6 +55,7 @@ type JobRow = {
   session_number: number | null
   session_total: number | null
   parent_job_id: string | null
+  extra_data: unknown
   people: PersonJoin | PersonJoin[]
 }
 
@@ -54,8 +64,31 @@ function person(row: JobRow): { name: string | null; phone: string | null } {
   return { name: p?.name ?? null, phone: p?.phone ?? null }
 }
 
+/**
+ * Dados do vale para a linha. `open` = vale em aberto: só aí a validade
+ * aparece, porque é o grupo em que ela é o assunto. Vale com dados malformados
+ * ainda leva a etiqueta (a marca é o que manda), só sem valor e validade.
+ */
+function toQueueVale(row: JobRow, today: string): QueueVale | null {
+  if (!isVale(row.extra_data)) return null
+  const vale = readVale(row.extra_data)
+  const open = isValeAberto(row.status, row.scheduled_at, row.extra_data)
+  const situacao = vale && open ? valeValidadeSituacao(vale.validade, today) : null
+  return {
+    presenteado: vale?.presenteado ?? '',
+    valorLabel: vale ? formatBRL(vale.valor) : '',
+    validadeLabel: situacao && vale ? `até ${formatDateBR(vale.validade)}` : '',
+    situacaoLabel: situacao ? valeValidadeLabel(situacao) : '',
+    vencido: situacao?.vencido ?? false,
+  }
+}
+
 /** `headTotals`: id da cabeça → `session_total`, para o "de Y" das filhas. */
-function toQueueJob(row: JobRow, headTotals: Map<string, number | null>): QueueJob {
+function toQueueJob(
+  row: JobRow,
+  headTotals: Map<string, number | null>,
+  today: string
+): QueueJob {
   const { name, phone } = person(row)
   const total = row.parent_job_id
     ? (headTotals.get(row.parent_job_id) ?? null)
@@ -76,6 +109,7 @@ function toQueueJob(row: JobRow, headTotals: Map<string, number | null>): QueueJ
     status: row.status,
     finalPrice: toNum(row.final_price),
     depositAmount: toNum(row.deposit_amount),
+    vale: toQueueVale(row, today),
   }
 }
 
@@ -86,7 +120,7 @@ export default async function AdminQueuePage() {
   const { data, error } = await admin
     .from('jobs')
     .select(
-      'id, status, quoted_price, final_price, deposit_amount, created_at, scheduled_at, description, body_region, session_number, session_total, parent_job_id, people(name, phone)'
+      'id, status, quoted_price, final_price, deposit_amount, created_at, scheduled_at, description, body_region, session_number, session_total, parent_job_id, extra_data, people(name, phone)'
     )
     .is('deleted_at', null)
     .in('status', ['quoted', 'confirmed', 'no_response'])
@@ -127,14 +161,18 @@ export default async function AdminQueuePage() {
   // grupo (filter mantém a ordem original).
   const needsPrice: QueueJob[] = []
   const awaitingReply: QueueJob[] = []
+  const openVales: Array<{ job: QueueJob; validade: string }> = []
   const awaitingSession: QueueJob[] = []
   const noResponse: QueueJob[] = []
 
+  const today = spToday()
   for (const row of rows) {
-    const job = toQueueJob(row, headTotals)
+    const job = toQueueJob(row, headTotals, today)
     if (row.status === 'quoted') {
       if (toNum(row.quoted_price) === null) needsPrice.push(job)
       else awaitingReply.push(job)
+    } else if (isValeAberto(row.status, row.scheduled_at, row.extra_data)) {
+      openVales.push({ job, validade: readVale(row.extra_data)?.validade ?? '' })
     } else if (row.status === 'confirmed') {
       awaitingSession.push(job)
     } else if (row.status === 'no_response') {
@@ -142,9 +180,20 @@ export default async function AdminQueuePage() {
     }
   }
 
+  // Validade mais próxima primeiro (chave "YYYY-MM-DD" ordena como texto).
+  // Vale malformado, sem validade legível, vai para o fim. `sort` é estável:
+  // empate mantém a ordem de criação da query.
+  const valesSorted = openVales
+    .sort((a, b) => {
+      if (!a.validade || !b.validade) return a.validade ? -1 : b.validade ? 1 : 0
+      return a.validade.localeCompare(b.validade)
+    })
+    .map((v) => v.job)
+
   const total =
     needsPrice.length +
     awaitingReply.length +
+    valesSorted.length +
     awaitingSession.length +
     noResponse.length
 
@@ -155,6 +204,7 @@ export default async function AdminQueuePage() {
       <div className="flex flex-col gap-fh-5">
         <Group title="Precisa de preço" jobs={needsPrice} />
         <Group title="Aguardando resposta" jobs={awaitingReply} />
+        <Group title="Vales em aberto" jobs={valesSorted} />
         <Group title="Aguardando sessão" jobs={awaitingSession} />
         <Group title="Sem resposta" jobs={noResponse} />
       </div>

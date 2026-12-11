@@ -116,6 +116,7 @@ Pra alimentar o filtro/badges: a page carrega em paralelo o catálogo de tags e 
 1. **Incremental por syncToken** (guardado em `calendar_sources.sync_token`). Primeira rodada e token invalidado (410): janela cheia de **−90d a +400d**.
 2. **Upsert por `(source_id, external_id)`**, respeitando a tabela de propriedade (§6). Rodar duas vezes = zero duplicata, zero perda de vínculo/flag manual.
 3. **Após upsert, na mesma rodada:** matcher (§9.1) e parser (§9.2) nos eventos tocados.
+   **Emenda de 11/12/2026 (Decisão #044):** ao fim da rodada, o matcher também reavalia os eventos do espelho sem pessoa, confirmados, com descrição e dentro da janela de 90 dias para trás, que não foram tocados. Mesma regra do §9.1; escrita só onde `person_id` segue nulo.
 4. **Cancelamento no Google →** `status='cancelled'` (a RPC some com ele; a linha fica).
 5. **Disparo:** Vercel Cron 2x/dia (07:00 e 15:00 BRT) + botão "Sincronizar agora" na página. Ambos batem na mesma rota interna protegida por `CRON_SECRET`. Resultado da rodada volta pra UI (n novos / n atualizados) e grava `last_synced_at`.
 

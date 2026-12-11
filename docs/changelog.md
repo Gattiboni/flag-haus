@@ -1465,3 +1465,162 @@ com os cinco valores e os 84 jobs existentes não mudam de comportamento. Códig
   sessão 1 é a cabeça) · #041 (sinal perdido é exibição, não status)
 
 ---
+
+## 2026-12-11 — CRM: vale-presente, anamnese de piercing e revínculo da agenda (dez/2026, itens 4–5)
+
+### A Lethicia entra no CRM pela mesma porta do Julio
+
+Segunda rodada do dia, três frentes em paralelo na mesma árvore de trabalho
+(sem branch; contrato de arquivos por frente em `docs/_instrucoes/dez2026/`).
+Fecha o vale-presente de Natal e liga o piercing ao CRM: anamnese própria, job
+nascendo classificado e agenda que reconhece o cliente mesmo quando ele se
+cadastra depois do horário marcado. Código: 12 arquivos alterados (+1.260
+−213) e 2 novos (173 linhas).
+
+### Adicionado
+
+- **Vale-presente (`job-vale.ts`, `createJob`/`updateJob`, Novo job, Funil,
+  detalhe, ficha):** vale vendido e pago é job `confirmed` sem data, com
+  `quoted_price` igual ao valor e quatro chaves em `extra_data` (`vale`,
+  `vale_valor`, `vale_validade`, `vale_presenteado`). Grupo "Vales em aberto"
+  no Funil, ordenado pela validade, com "vence em N dias" / "vence hoje" /
+  "vencido há N dias". Ganhou data, o vale segue para "Aguardando sessão" com
+  etiqueta. Os três campos são editáveis no detalhe, no mesmo Salvar. Valores
+  sugeridos (300/500/800) e validade padrão (31/01/2027) são constantes de
+  `job-vale.ts`: campanha nova troca só ali.
+- **Anamnese por serviço (`/antes-da-sessao`):** tela "O que você vem fazer?"
+  antes da abertura quando o link vem sem serviço; `?servico=piercing` ou
+  `?servico=tattoo` pula a tela. Ramo de piercing na voz da Lethicia: 29 passos
+  (sem "primeira tatuagem" e "estilos"), textos de `docs/copy_anamnese_piercing_v1.md`.
+  Os dois ramos vivem lado a lado num mapa de copy no `AnamneseForm.tsx`. O ramo
+  de tatuagem segue texto por texto igual ao anterior.
+- **Termo de piercing congelado:** `docs/legal/consentimento_anamnese_piercing_v1.md`,
+  versão `anamnese-piercing-v1-2026-12`, com `procedure`, `health` e `image`
+  próprios e `lgpd`/`marketing` idênticos ao termo de tatuagem. `policy.ts`
+  ganha a constante e a função que devolve a versão pelo serviço; a action
+  reafirma a versão no servidor.
+- **Job nasce classificado:** `service.ts` define os dois serviços e o artista
+  padrão de cada um (`tattoo → julio`, `piercing → lethicia`). A action deriva
+  o artista no servidor e envia `service_type` + `artist` à RPC.
+- **Banco (1 migration via MCP, `submit_anamnese_service_type_artist`):** a RPC
+  `submit_anamnese` lê `service_type` (ausente = `tattoo`; valor fora dos dois
+  levanta `invalid_service_type`) e `artist` (ausente = `julio`, minúsculas),
+  grava nas colunas do job e no payload de `form.anamnese_submitted`. Payload
+  antigo se comporta como antes. Permissões da função inalteradas. Snapshot
+  `docs/db/schema.sql` regenerado por `npm run moas` no fechamento.
+- **Revínculo da agenda (`sync.ts`, passe `relinkOrphans`):** ao fim de cada
+  sincronização, eventos do espelho sem pessoa, confirmados, com descrição e
+  dentro da janela são reavaliados pela MESMA regra de telefone. Escrita com
+  `person_id is null` no WHERE (vínculo manual vence). Falha do passe não
+  derruba o sync. `SyncCounts` ganha `revinculados`.
+- **`docs/_instrucoes/dez2026/`:** orquestração e especificação por frente,
+  com o contrato de dados de cada entrega. É o de-para desta rodada
+  (Decisão #038).
+
+### Alterado
+
+- `updateJob` passa a montar um `extra_data` único por update: remarcar e
+  editar o vale no mesmo Salvar não se apagam. Regra dos `reschedules` igual.
+- Ficha: job com sinal perdido mostra "—" à direita (fecha a pendência da
+  entrada anterior).
+- `docs/contrato_dados_calendario_tags_flag_haus.md` §8: emenda registrando o
+  passe de revínculo (Decisão #044).
+- `getAnamneseProfileByPhone` devolve a versão do termo da última resposta de
+  imagem.
+
+### Validado
+
+- **Banco:** RPC com 4 casos em bloco com rollback (payload antigo →
+  tattoo/julio; piercing + lethicia; serviço inválido recusado; piercing sem
+  artista → julio).
+- **Frente A pela tela, com SQL a cada passo:** vale de 500 com as quatro
+  chaves e evento `created.vale`; "Vales em aberto" com "vence em 51 dias";
+  compradora como `agendar`; sem presenteado e valor 0 recusados; job comum
+  sem nenhuma chave `vale*`; validade vencida mostra "vencido há 10 dias";
+  remarcar + editar vale no mesmo Salvar gravou os dois (1 entrada em
+  `reschedules`, 1 evento); baixa com final 650 e `vale_valor` intacto; sinal
+  perdido com "—" na ficha.
+- **Frente B pela tela:** tela de escolha sem parâmetro; piercing percorrido
+  inteiro e enviado (job `piercing`/`lethicia`/`quoted`, `acquisition_source`
+  gravado, 5 aceites em `anamnese-piercing-v1-2026-12`, evento com serviço e
+  artista); tatuagem percorrida inteira e enviada (31 passos, job
+  `tattoo`/`julio`, 5 aceites em `anamnese-v1-2026-07`); pessoa com "sim" de
+  imagem no termo de tatuagem é perguntada de novo no piercing; menor de 18 no
+  piercing cai no bloqueio com o texto dela e zero escrita; erro de campo vazio
+  do passo 4 com texto de piercing. Conferência por script: 23 de 24 frases do
+  termo de piercing e 21 de 23 do termo de tatuagem presentes literais no
+  formulário; as demais são linhas com resposta interpolada.
+- **Frente C em sincronização incremental real:** 4 eventos plantados no
+  espelho. O de um telefone vinculou (`match_source='phone'`); dois telefones,
+  cancelado e fora da janela ficaram intocados.
+- **Regressão:** itens 1 a 3 funcionando; Funil, Cadastros e Calendário iguais
+  para os jobs reais. Dados de teste apagados (3 pessoas, 4 jobs, 9 eventos,
+  10 aceites, 2 anamneses, 4 eventos de agenda).
+- Codinho: typecheck do projeto e lint dos arquivos tocados limpos, rodados uma
+  vez pelo gerente depois que as três frentes devolveram.
+
+### Corrigido na esteira
+
+- **Telas finais do piercing assinadas "— Julio" (pego no β):** sucesso e
+  bloqueio de menor caíam no padrão do `TerminalScreen`. Passam a usar a
+  assinatura do serviço. Bloqueio conferido na tela; sucesso conferido por
+  código (mesma variável).
+- **Erro do passo 4 sem texto de piercing (falha do copy do Claudinho):** a
+  mensagem de campo vazio citava regiões de tatuagem. Linha acrescentada ao
+  copy e aplicada.
+- **Critério 6 da frente C mal definido (Claudinho):** o dry-run da rota exige
+  modo cheio, em que o passe de revínculo nunca aparece isolado. Substituído
+  pela validação com eventos plantados; a rota do cron não mudou.
+- **Dado real corrigido por SQL:** 1 job de 15/12 estava como `piercing`/`julio`
+  por clique errado na criação; voltou a `tattoo`, com evento `admin.job_updated`
+  de origem `admin_mcp`. O detalhe do job não tem campo de tipo, então a tela
+  não permitia a correção.
+- **Efeito real do revínculo no β:** 1 evento do Julio de 06/11, com telefone
+  na descrição e órfão desde novembro, foi vinculado na primeira sincronização
+  com o passe novo.
+
+### Comportamentos documentados (não são bugs)
+
+- A RPC não deduz artista pelo serviço: piercing sem `artist` nasce `julio`.
+  Quem garante o par é a action.
+- No ramo de piercing, `lgpd` e `marketing` também gravam a versão de piercing
+  quando são coletados ali; o texto é o mesmo do termo de tatuagem.
+- Trocar de serviço no meio do formulário zera os aceites de procedimento,
+  saúde e LGPD: o texto aceito era o do outro serviço.
+- "Sim" de imagem dado no termo de tatuagem não vale para piercing (aquele
+  texto prometia foto sem rosto).
+- O vale fica na pessoa que comprou. A receita dele conta no mês da sessão
+  (Decisão #039), não no mês em que o dinheiro entrou.
+- A anamnese nunca teve uso real em produção até aqui: existia 1 envio, de
+  teste, de agosto. A base veio do `/cadastro`.
+
+### Pendências reconhecidas
+
+- β em localhost contra o banco de produção; falta o smoke pós-deploy,
+  incluindo o link `?servico=piercing` no ar.
+- Leitura do termo de piercing pela Lethicia não registrada.
+- Adoção: em novembro, 0 de 22 sessões dela tinham telefone na descrição do
+  evento. Sem esse hábito e sem ela mandar o link da anamnese, nada se liga.
+- Baixa de job de piercing: a Lethicia não tem acesso ao admin. Até a leitura
+  automática do relatório mensal dela (a especificar com o primeiro relatório
+  real, de dezembro), o Julio dá baixa pela tela.
+- Vale vencido sem uso: só exibição; regra a decidir em fevereiro.
+- Não exercitados: recusa de `vale` em job comum (só existe no servidor);
+  segunda sincronização seguida; 390 px.
+- `revinculados` não aparece no aviso do "Sincronizar agora".
+- Detalhe do job sem campo de tipo de serviço e artista: correção de
+  classificação hoje exige SQL.
+- Dados do Google na tela do CRM (item 6b): adiado, via API.
+- Advisor do Supabase, anteriores a esta rodada: 7 funções sem `search_path`
+  fixo (inclui a `submit_anamnese` recriada), `unaccent` em `public`, proteção
+  de senha vazada desligada.
+- Herdadas da entrada anterior e ainda vivas: receita mensal na regra nova;
+  README defasado; `moas` sem comments de coluna; 4 erros de ESLint fora do
+  escopo.
+
+### Decisões relacionadas
+
+- #042 (vale-presente) · #043 (anamnese por serviço e termo de piercing) ·
+  #044 (revínculo de eventos órfãos)
+
+---

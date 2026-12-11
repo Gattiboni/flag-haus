@@ -11,6 +11,13 @@ import {
   type SessionFormState,
   type SessionHeadOption,
 } from '@/lib/domain/job-session'
+import {
+  VALE_PRESENTEADO_MAX,
+  VALE_VALIDADE_PADRAO,
+  VALE_VALORES_SUGERIDOS,
+  isDateKey,
+} from '@/lib/domain/job-vale'
+import { formatBRL } from '@/lib/format'
 
 /**
  * Criação manual de job (#4d) — o cliente que chegou pelo WhatsApp, pela
@@ -20,6 +27,10 @@ import {
  * opinião. O job nasce "A orçar"; marcar "sessão já combinada" (só habilitado
  * com data preenchida) faz nascer "Confirmado". Depois disso quem move status é
  * o Funil, como em qualquer job — este formulário não é um segundo editor.
+ *
+ * Vale-presente (item 4) é a exceção que confirma a regra: vale vendido e pago
+ * nasce "Confirmado" sem data, e por isso o checkbox esconde data, orçado,
+ * sinal e sessão — o valor do vale vira o orçado, a data é do presenteado.
  *
  * Fecha em Esc como qualquer painel do admin. Ao salvar, o `revalidatePath` do
  * server re-renderiza a ficha: o job aparece em "Jobs ativos" sem que este
@@ -66,6 +77,10 @@ const EMPTY = {
   artistChoice: 'julio' as ArtistChoice,
   artistOther: '',
   session: SESSION_FORM_OFF,
+  vale: false,
+  valeValor: '',
+  valeValidade: VALE_VALIDADE_PADRAO,
+  valePresenteado: '',
 }
 
 export function NewJob({
@@ -111,12 +126,6 @@ export function NewJob({
     const size = parseNum(form.sizeCm, true)
     if (!size.ok) return setError('Tamanho inválido (deve ser maior que zero).')
 
-    const price = parseNum(form.quotedPrice, false)
-    if (!price.ok) return setError('Preço orçado inválido.')
-
-    const deposit = parseNum(form.depositAmount, false)
-    if (!deposit.ok) return setError('Valor do sinal inválido.')
-
     // "Outro" sem nome não vira job: o server aplica a mesma regra (artist
     // não-vazio), mas o erro é melhor aqui, ao lado do campo.
     const artist =
@@ -124,6 +133,35 @@ export function NewJob({
         ? form.artistOther.trim().toLowerCase()
         : form.artistChoice
     if (!artist) return setError('Informe quem vai executar o job.')
+
+    if (form.vale) {
+      // Vale: só os campos que a action aceita junto com ele. Preço, sinal,
+      // data e sessão nem saem daqui (a action recusaria).
+      const valor = parseNum(form.valeValor, true)
+      if (!valor.ok || valor.value === null) {
+        return setError('O valor do vale tem que ser maior que zero.')
+      }
+      const presenteado = form.valePresenteado.trim()
+      if (!presenteado) return setError('Informa para quem é o vale.')
+      if (!isDateKey(form.valeValidade)) return setError('Validade do vale inválida.')
+
+      return submit({
+        personId,
+        description: form.description,
+        bodyRegion: form.bodyRegion,
+        style: form.style,
+        sizeCm: size.value,
+        serviceType: form.serviceType,
+        artist,
+        vale: { valor: valor.value, validade: form.valeValidade, presenteado },
+      })
+    }
+
+    const price = parseNum(form.quotedPrice, false)
+    if (!price.ok) return setError('Preço orçado inválido.')
+
+    const deposit = parseNum(form.depositAmount, false)
+    if (!deposit.ok) return setError('Valor do sinal inválido.')
 
     let session: CreateJobInput['session']
     if (form.session.enabled) {
@@ -148,6 +186,10 @@ export function NewJob({
       ...(session ? { session } : {}),
     }
 
+    submit(payload)
+  }
+
+  function submit(payload: CreateJobInput) {
     startSaving(async () => {
       const res = await createJob(payload)
       if (res.status === 'ok') {
@@ -236,12 +278,38 @@ export function NewJob({
         />
       )}
 
-      <SessionFields
-        value={form.session}
-        heads={sessionHeads}
+      {!form.vale && (
+        <SessionFields
+          value={form.session}
+          heads={sessionHeads}
+          disabled={saving}
+          onChange={(v) => set('session', v)}
+        />
+      )}
+
+      <Checkbox
+        label="Vale-presente"
+        description={
+          form.vale
+            ? 'Vale pago entra como confirmado, sem data. Quando o presenteado marcar, é só pôr a data no job.'
+            : undefined
+        }
+        checked={form.vale}
         disabled={saving}
-        onChange={(v) => set('session', v)}
+        onChange={(e) => set('vale', e.target.checked)}
       />
+
+      {form.vale && (
+        <ValeFields
+          valor={form.valeValor}
+          validade={form.valeValidade}
+          presenteado={form.valePresenteado}
+          disabled={saving}
+          onValor={(v) => set('valeValor', v)}
+          onValidade={(v) => set('valeValidade', v)}
+          onPresenteado={(v) => set('valePresenteado', v)}
+        />
+      )}
 
       <div className="grid grid-cols-2 gap-fh-4">
         <Input
@@ -276,54 +344,60 @@ export function NewJob({
       />
 
       {/* Orçado e sinal lado a lado: são os dois valores que o Julio combina
-          na conversa. O Estilo subiu para linha própria para abrir o par. */}
-      <div className="grid grid-cols-2 gap-fh-4">
-        <Input
-          label="Preço orçado"
-          prefix="R$"
-          type="text"
-          inputMode="decimal"
-          placeholder="—"
-          value={form.quotedPrice}
-          disabled={saving}
-          onChange={(e) => set('quotedPrice', e.target.value)}
-        />
-        <Input
-          label="Sinal"
-          prefix="R$"
-          type="text"
-          inputMode="decimal"
-          placeholder="—"
-          helperText="Se o cliente já pagou sinal."
-          value={form.depositAmount}
-          disabled={saving}
-          onChange={(e) => set('depositAmount', e.target.value)}
-        />
-      </div>
+          na conversa. O Estilo subiu para linha própria para abrir o par.
+          Vale esconde os dois, a data e o "já combinada": nada disso existe
+          na venda de um vale. */}
+      {!form.vale && (
+        <>
+          <div className="grid grid-cols-2 gap-fh-4">
+            <Input
+              label="Preço orçado"
+              prefix="R$"
+              type="text"
+              inputMode="decimal"
+              placeholder="—"
+              value={form.quotedPrice}
+              disabled={saving}
+              onChange={(e) => set('quotedPrice', e.target.value)}
+            />
+            <Input
+              label="Sinal"
+              prefix="R$"
+              type="text"
+              inputMode="decimal"
+              placeholder="—"
+              helperText="Se o cliente já pagou sinal."
+              value={form.depositAmount}
+              disabled={saving}
+              onChange={(e) => set('depositAmount', e.target.value)}
+            />
+          </div>
 
-      <Input
-        label="Data da sessão"
-        type="datetime-local"
-        optionalText="opcional"
-        helperText="Horário de Brasília. Sem data, o job fica esperando agendamento."
-        value={form.scheduledAt}
-        disabled={saving}
-        onChange={(e) => set('scheduledAt', e.target.value)}
-      />
+          <Input
+            label="Data da sessão"
+            type="datetime-local"
+            optionalText="opcional"
+            helperText="Horário de Brasília. Sem data, o job fica esperando agendamento."
+            value={form.scheduledAt}
+            disabled={saving}
+            onChange={(e) => set('scheduledAt', e.target.value)}
+          />
 
-      {/* O status nasce daqui, não de um dropdown: com data + confirmação o job
-          nasce "Confirmado"; sem uma das duas, "A orçar". */}
-      <Checkbox
-        label="Sessão já combinada com o cliente"
-        description={
-          hasDate
-            ? 'O job nasce "Confirmado" em vez de "A orçar".'
-            : 'Preenche a data da sessão para marcar isto.'
-        }
-        checked={hasDate && form.sessionAgreed}
-        disabled={saving || !hasDate}
-        onChange={(e) => set('sessionAgreed', e.target.checked)}
-      />
+          {/* O status nasce daqui, não de um dropdown: com data + confirmação o job
+              nasce "Confirmado"; sem uma das duas, "A orçar". */}
+          <Checkbox
+            label="Sessão já combinada com o cliente"
+            description={
+              hasDate
+                ? 'O job nasce "Confirmado" em vez de "A orçar".'
+                : 'Preenche a data da sessão para marcar isto.'
+            }
+            checked={hasDate && form.sessionAgreed}
+            disabled={saving || !hasDate}
+            onChange={(e) => set('sessionAgreed', e.target.checked)}
+          />
+        </>
+      )}
 
       <div className="flex items-center justify-end gap-fh-3">
         {error && (
@@ -339,6 +413,84 @@ export function NewJob({
         </Button>
       </div>
     </div>
+  )
+}
+
+/**
+ * Campos do vale-presente no Novo job. Sugestões da campanha como escolha
+ * rápida (preenchem o campo, que segue livre). Em 390px: valor e validade lado
+ * a lado, "Para quem é" em linha própria.
+ */
+function ValeFields({
+  valor,
+  validade,
+  presenteado,
+  disabled,
+  onValor,
+  onValidade,
+  onPresenteado,
+}: {
+  valor: string
+  validade: string
+  presenteado: string
+  disabled?: boolean
+  onValor: (v: string) => void
+  onValidade: (v: string) => void
+  onPresenteado: (v: string) => void
+}) {
+  const current = Number(valor.trim().replace(',', '.'))
+  return (
+    <>
+      {/* `primary` é um por tela (o "Criar job"): a sugestão escolhida vira
+          secondary, as outras tertiary. */}
+      <div className="flex flex-wrap gap-fh-2" role="group" aria-label="Valores sugeridos">
+        {VALE_VALORES_SUGERIDOS.map((v) => (
+          <Button
+            key={v}
+            size="sm"
+            variant={current === v ? 'secondary' : 'tertiary'}
+            disabled={disabled}
+            aria-pressed={current === v}
+            onClick={() => onValor(String(v))}
+          >
+            {formatBRL(v)}
+          </Button>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-2 gap-fh-4">
+        <Input
+          label="Valor do vale"
+          prefix="R$"
+          type="text"
+          inputMode="decimal"
+          placeholder="—"
+          required
+          value={valor}
+          disabled={disabled}
+          onChange={(e) => onValor(e.target.value)}
+        />
+        <Input
+          label="Válido até"
+          type="date"
+          required
+          value={validade}
+          disabled={disabled}
+          onChange={(e) => onValidade(e.target.value)}
+        />
+      </div>
+
+      <Input
+        label="Para quem é"
+        type="text"
+        placeholder="Nome de quem vai usar"
+        required
+        maxLength={VALE_PRESENTEADO_MAX}
+        value={presenteado}
+        disabled={disabled}
+        onChange={(e) => onPresenteado(e.target.value)}
+      />
+    </>
   )
 }
 

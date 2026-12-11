@@ -4,7 +4,12 @@ import { z } from 'zod'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { toE164 } from '@/lib/utils/phone'
 import { isEligibleAge } from '@/lib/utils/age'
-import { POLICY_VERSION_ANAMNESE } from '@/lib/legal/policy'
+import { anamnesePolicyVersionFor } from '@/lib/legal/policy'
+import {
+  ANAMNESE_SERVICES,
+  defaultArtistFor,
+  type AnamneseService,
+} from '@/lib/domain/service'
 
 const INVALID_PHONE_REASON =
   'Número inválido pra esse país — confere o DDD e a quantidade de dígitos?'
@@ -38,6 +43,9 @@ export type AnamneseProfile = {
   lgpd_valid: boolean
   marketing: boolean | null // preferência atual (última linha), null = nunca respondeu
   image: boolean | null // autorização atual (última linha), null = nunca respondeu
+  // policy_version da última resposta de imagem (null = nunca respondeu). O ramo
+  // de piercing só confirma imagem se ela bater com a versão de piercing.
+  image_policy_version: string | null
 }
 
 export type GetAnamneseProfileResult =
@@ -75,7 +83,7 @@ export async function getAnamneseProfileByPhone(
 
     const { data: consents, error: cErr } = await supabase
       .from('consents')
-      .select('consent_type, granted, valid_until, created_at')
+      .select('consent_type, granted, valid_until, created_at, policy_version')
       .eq('person_id', person.id)
       .in('consent_type', ['lgpd', 'marketing', 'image'])
       .order('created_at', { ascending: false }) // §5: estado = linha mais recente
@@ -110,6 +118,7 @@ export async function getAnamneseProfileByPhone(
         lgpd_valid,
         marketing: latestMkt ? latestMkt.granted : null,
         image: latestImg ? latestImg.granted : null,
+        image_policy_version: latestImg?.policy_version ?? null,
       },
     }
   } catch (e) {
@@ -151,6 +160,9 @@ const anamnesePayloadSchema = z.object({
     }),
   mode: z.enum(['new', 'returning']),
   source: z.literal('form_anamnese'),
+  // Serviço do formulário (tela de escolha ou ?servico=). Obrigatório vindo do
+  // form. O artista NÃO vem do client: é derivado no servidor (submitAnamnese).
+  service_type: z.enum(ANAMNESE_SERVICES),
 
   name: z.string().nullable(),
   email: z.string().email().nullable().or(z.literal('').transform(() => null)),
@@ -214,12 +226,20 @@ const RPC_EXCEPTIONS: Record<string, string> = {
   invalid_phone: INVALID_PHONE_REASON,
   invalid_submission_id: 'Sessão inválida — recarrega a página e tenta de novo?',
   birth_date_required: 'Precisamos da sua data de nascimento pra seguir.',
-  minor_not_allowed: 'Só tatuamos maiores de 18, sem exceção.',
   consent_policy_version_required:
     'Não consegui registrar os consentimentos — recarrega e tenta de novo?',
+  invalid_service_type:
+    'Não consegui identificar o serviço — recarrega a página e tenta de novo?',
 }
 
-function translateRpcError(message: string): string {
+// minor_not_allowed depende do serviço (copy de piercing, docs/copy_anamnese_piercing_v1.md).
+const MINOR_NOT_ALLOWED: Record<AnamneseService, string> = {
+  tattoo: 'Só tatuamos maiores de 18, sem exceção.',
+  piercing: 'Só atendo maiores de 18, sem exceção.',
+}
+
+function translateRpcError(message: string, service: AnamneseService): string {
+  if (message.includes('minor_not_allowed')) return MINOR_NOT_ALLOWED[service]
   for (const [code, friendly] of Object.entries(RPC_EXCEPTIONS)) {
     if (message.includes(code)) return friendly
   }
@@ -228,7 +248,8 @@ function translateRpcError(message: string): string {
 
 /**
  * Submit único do /antes-da-sessao. Valida com Zod, garante que todo consent
- * carrega a POLICY_VERSION_ANAMNESE e chama a RPC transacional submit_anamnese
+ * carrega a versão do termo do serviço (anamnesePolicyVersionFor), deriva o
+ * artista pelo serviço (nunca do client) e chama a RPC transacional submit_anamnese
  * (people + jobs + clinical_records + consents + motivations + events, tudo numa
  * transação, com idempotência por submission_id).
  */
@@ -247,11 +268,17 @@ export async function submitAnamnese(
 
   const p = parsed.data
 
-  // Fonte única da versão: reafirma a constante em cada consent, ignorando o que
-  // veio do client. Garante que o banco e o texto congelado nunca divergem.
+  // Artista derivado NO SERVIDOR pelo serviço. A RPC não deduz: piercing sem
+  // `artist` nasceria `julio`. Quem garante o par serviço/artista é aqui.
+  const artist = defaultArtistFor(p.service_type)
+
+  // Fonte única da versão: reafirma a versão do termo DO SERVIÇO em cada consent,
+  // ignorando o que veio do client. Garante que o banco e o texto congelado
+  // nunca divergem.
+  const policyVersion = anamnesePolicyVersionFor(p.service_type)
   const consents = p.consents.map((c) => ({
     ...c,
-    policy_version: POLICY_VERSION_ANAMNESE,
+    policy_version: policyVersion,
   }))
 
   try {
@@ -263,6 +290,8 @@ export async function submitAnamnese(
         birth_date: p.birth_date,
         mode: p.mode,
         source: p.source,
+        service_type: p.service_type,
+        artist,
         name: p.name,
         email: p.email,
         lat: p.lat,
@@ -278,7 +307,10 @@ export async function submitAnamnese(
     if (error) {
       console.error('[submitAnamnese] rpc error:', error.message)
       // Erro conhecido da RPC → mensagem legível; genérico → tenta de novo.
-      return { status: 'error', message: translateRpcError(error.message) }
+      return {
+        status: 'error',
+        message: translateRpcError(error.message, p.service_type),
+      }
     }
 
     console.log(

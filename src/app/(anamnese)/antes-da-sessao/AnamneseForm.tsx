@@ -10,7 +10,11 @@ import type {
 } from '@/app/actions/anamnese'
 import { calculateAge } from '@/lib/utils/age'
 import { toE164 } from '@/lib/utils/phone'
-import { POLICY_VERSION_ANAMNESE } from '@/lib/legal/policy'
+import {
+  anamnesePolicyVersionFor,
+  POLICY_VERSION_ANAMNESE_PIERCING,
+} from '@/lib/legal/policy'
+import type { AnamneseService } from '@/lib/domain/service'
 import { StepShell } from '@/components/form/StepShell'
 import { TerminalScreen } from '@/components/form/TerminalScreen'
 import { OptionPills } from '@/components/form/OptionPills'
@@ -20,6 +24,8 @@ import { PhoneField } from '@/components/form/PhoneField'
 import { Alert, Card, Checkbox, Input, Textarea } from '@/components/ui'
 
 type Props = {
+  // Serviço vindo do link (?servico=). null = mostra a tela de escolha.
+  initialService: AnamneseService | null
   getProfileAction: (phone: string, country?: string) => Promise<GetAnamneseProfileResult>
   submitAction: (payload: AnamnesePayload) => Promise<SubmitAnamneseResult>
 }
@@ -28,6 +34,18 @@ type Mode = 'new' | 'returning'
 type YN = '' | 'yes' | 'no'
 
 type FormState = {
+  // ── serviço ──
+  // service: o serviço em vigor (vindo do link ou confirmado na tela de escolha).
+  // serviceDraft: o que está marcado na tela de escolha, antes de confirmar.
+  // choosing: a tela de escolha está na frente agora.
+  // choiceShown: a tela de escolha existe nesta visita (link sem ?servico=);
+  //   só então "Voltar" a partir da abertura volta pra ela.
+  service: AnamneseService | null
+  serviceDraft: AnamneseService | null
+  choosing: boolean
+  choiceShown: boolean
+  serviceError: string | null
+
   stepIndex: number
   visibleSteps: number[]
   mode: Mode
@@ -103,14 +121,27 @@ type FormState = {
 // o wizard navega por índice na lista de visíveis, não pelo número do step.
 const ALL_STEPS = Array.from({ length: 31 }, (_, i) => i)
 
+// Ramo de piercing: 23 (primeira tatuagem) e 28 (estilos/temas) não existem.
+// Não aparecem, não gravam is_first_tattoo nem interests, e saem da contagem.
+const PIERCING_SKIPPED_STEPS = new Set([23, 28])
+
 /**
  * Steps visíveis: "pula o que já tem" é POR CAMPO (Spec #3c §4), nunca por bloco.
  * Saúde (4–11) e os consentimentos procedure/health (14,15) NUNCA somem, nem
  * para recorrente. Só quatro steps podem sumir de vez quando já respondidos.
+ * No piercing, 23 e 28 saem sempre (antes de qualquer regra de recorrente).
  */
-function computeVisible(mode: Mode, profile: AnamneseProfile | null): number[] {
-  if (mode === 'new' || !profile) return ALL_STEPS
-  return ALL_STEPS.filter((s) => {
+function computeVisible(
+  mode: Mode,
+  profile: AnamneseProfile | null,
+  service: AnamneseService
+): number[] {
+  const base =
+    service === 'piercing'
+      ? ALL_STEPS.filter((s) => !PIERCING_SKIPPED_STEPS.has(s))
+      : ALL_STEPS
+  if (mode === 'new' || !profile) return base
+  return base.filter((s) => {
     switch (s) {
       case 3:
         // gate: pula só quem já tem nascimento válido de maior de 18.
@@ -129,7 +160,35 @@ function computeVisible(mode: Mode, profile: AnamneseProfile | null): number[] {
   })
 }
 
+/**
+ * Imagem só vira "você disse SIM/NÃO, continua valendo?" quando a última
+ * resposta vale para o texto que a pessoa está vendo agora.
+ * - tatuagem: qualquer resposta anterior (comportamento de sempre).
+ * - piercing: só resposta dada na versão de piercing. O termo de piercing avisa
+ *   que parte do rosto pode aparecer; um "sim" do termo de tatuagem não cobre.
+ */
+function imageConfirmable(
+  profile: AnamneseProfile | null,
+  service: AnamneseService
+): boolean {
+  if (!profile || profile.image === null) return false
+  if (service === 'piercing')
+    return profile.image_policy_version === POLICY_VERSION_ANAMNESE_PIERCING
+  return true
+}
+
+/** Pré-carga da resposta de imagem pro caminho de confirmação (§13). */
+function imagePrefill(profile: AnamneseProfile | null, service: AnamneseService): YN {
+  if (!imageConfirmable(profile, service)) return ''
+  return profile!.image ? 'yes' : 'no'
+}
+
 const initialState: FormState = {
+  service: null,
+  serviceDraft: null,
+  choosing: false,
+  choiceShown: false,
+  serviceError: null,
   stepIndex: 0,
   visibleSteps: ALL_STEPS,
   mode: 'new',
@@ -201,20 +260,245 @@ const errCls = 'fh-error mt-fh-2'
 // Lista dos textos jurídicos congelados (consentimentos).
 const listCls = 'list-disc pl-5 flex flex-col gap-fh-2'
 
-export function AnamneseForm({ getProfileAction, submitAction }: Props) {
-  const [state, setState] = useState<FormState>(initialState)
+// ─── Copy por serviço ───────────────────────────────────────
+// Só o texto que MUDA entre os ramos mora aqui; o resto do wizard é comum e fica
+// no JSX. Pra conferir o ramo de piercing basta ler COPY.piercing contra:
+// - docs/copy_anamnese_piercing_v1.md (telas);
+// - docs/legal/consentimento_anamnese_piercing_v1.md (procedure, health, image:
+//   CONGELADOS, cópia byte a byte; lgpd e marketing são idênticos aos de
+//   tatuagem e por isso ficam no JSX comum).
+// COPY.tattoo é o texto de sempre, movido do JSX sem mudar uma vírgula
+// (consentimentos: docs/legal/consentimento_anamnese_v1.md).
+
+type ServiceCopy = {
+  opening: { title: string; paragraphs: string[]; signature: string } // step 0
+  blocked: { title: string; paragraphs: string[] } // menor de 18
+  success: { title: string; paragraphs: string[] } // pós-submit
+  // (mensagem de erro do servidor pra menor de 18: actions/anamnese.ts)
+  bodyRegion: { title: string; help: string; placeholder: string; emptyError: string } // step 4
+  allergiesHelp: string // step 5
+  medicationHelp: string[] // step 6
+  skin: { regionFallback: string; help: string } // step 8
+  healthNotes: { title: string; help: string[] } // step 10
+  substances: { title: string; help: string } // step 11
+  procedure: { title: string; intro: string; items: string[]; checkbox: string } // step 14
+  healthConsent: { title: string; paragraphs: string[]; checkbox: string } // step 15
+  imageFirst: { title: string; question: string; note: string } // step 17 (1ª vez)
+  motivation: { title: string; help: string } // step 29
+}
+
+const COPY: Record<AnamneseService, ServiceCopy> = {
+  tattoo: {
+    opening: {
+      title: 'Antes da sua sessão.',
+      paragraphs: [
+        'Tem algumas coisas que precisamos confirmar juntos antes do dia.',
+        'Saúde, segurança, e os seus dados com a gente. Leva uns 3 a 5 minutos.',
+        'Pode fazer agora pelo celular mesmo.',
+      ],
+      signature: '— Julio',
+    },
+    blocked: {
+      title: 'Obrigado pela honestidade.',
+      paragraphs: [
+        'A gente não tatua menores de 18, sem exceção. É o que a lei pede e o que a gente acredita.',
+        'Quando você completar 18, a gente vai estar aqui.',
+      ],
+    },
+    success: {
+      title: 'Fechou.',
+      paragraphs: [
+        'Cadastro atualizado, saúde checada, combinações alinhadas.',
+        'Agora a gente segue pra confirmação final da sessão e as orientações de cuidado pré-tatuagem — chegam aqui pelo WhatsApp.',
+        'Qualquer coisa antes do dia, me chama.',
+      ],
+    },
+    bodyRegion: {
+      title: 'Onde vai ser a tatuagem?',
+      help: 'Só a região — braço, costela, coxa, costas. Preciso saber pra te perguntar certo sobre a pele.',
+      placeholder: 'Ex.: antebraço esquerdo',
+      emptyError: 'Só a região — braço, costela, coxa, costas…',
+    },
+    allergiesHelp:
+      'Pode ser a látex, antisséptico, anestésico, antibiótico, metal, pigmento, adesivo — qualquer coisa que já te causou reação.',
+    medicationHelp: ['Vale qualquer remédio de uso contínuo, mesmo que pareça simples.'],
+    skin: {
+      regionFallback: 'onde vai ser a tatuagem',
+      help: 'Pergunto sobre psoríase, eczema, vitiligo, machucado recente, queloide de outra tatuagem, qualquer coisa fora do normal naquela área.',
+    },
+    healthNotes: {
+      title:
+        'Tem alguma condição de saúde, infecção transmissível pelo sangue, ou tratamento em curso que possa afetar cicatrização, sangramento, risco de infecção, ou que peça acompanhamento médico antes de tatuar?',
+      help: ['Pode ser texto livre. Tudo que você me contar fica entre a gente.'],
+    },
+    substances: {
+      title:
+        'Nas últimas 24 horas antes da sessão, você pretende beber álcool ou usar alguma substância que afete coagulação?',
+      help: 'Pergunto porque mexe com sangramento, sensação na hora e qualidade da cicatrização.',
+    },
+    procedure: {
+      title: 'Uma confirmação importante.',
+      intro: 'Eu entendo e concordo que:',
+      items: [
+        'Estou pedindo essa tatuagem por escolha minha, sem pressão de ninguém.',
+        'Tatuagem é permanente. Pode precisar de retoque depois de cicatrizada.',
+        'Existem riscos conhecidos: cicatrização variável, reação alérgica rara, infecção se o cuidado pós não for seguido.',
+        'As informações de saúde que dei aqui são verdadeiras.',
+        'O Julio pode adiar ou recusar a sessão se identificar algum risco — pela segurança dos dois lados.',
+        'Vou receber e seguir as orientações de cuidado depois da sessão.',
+      ],
+      checkbox: 'Confirmo todas essas combinações',
+    },
+    healthConsent: {
+      title: 'Uma autorização separada, e ela é específica.',
+      paragraphs: [
+        'As informações de saúde que você acabou de me dar — alergias, medicação, condição de pele, e o que mais tiver aparecido aqui — são dados sensíveis. A lei trata elas de um jeito diferente, e eu também.',
+        'Elas servem pra uma coisa só: decidir se dá pra tatuar com segurança, e como. Não vão pra lista de e-mail, não viram post, não vão pra lugar nenhum.',
+        'Ficam guardadas porque a vigilância sanitária pede registro do procedimento. Você pode pedir acesso, correção ou apagamento quando quiser — e revogar essa autorização também, falando comigo no WhatsApp (11) 97661-7569.',
+      ],
+      checkbox: 'Autorizo o uso das minhas informações de saúde pra isso',
+    },
+    imageFirst: {
+      title: 'Última coisa do consentimento — e essa é opcional.',
+      question:
+        'Posso usar fotos do trabalho finalizado no Instagram, portfólio e site da Flag Haus?',
+      note: 'Sem rosto, sem identificação — só a tatuagem.',
+    },
+    motivation: {
+      title: 'O que te trouxe pra essa tatuagem?',
+      help: 'Pode ser uma fase, uma data, algo que você sempre quis, uma ideia que veio agora. Pode ser nada disso e tá tudo bem também. Se quiser contar, é uma das partes mais legais do processo pra mim.',
+    },
+  },
+
+  piercing: {
+    opening: {
+      title: 'Oi, aqui é a Lethicia, body piercer da Flag Haus.',
+      paragraphs: [
+        'Antes do dia, preciso confirmar algumas coisas com você: saúde, segurança e os seus dados. Leva uns 3 a 5 minutos.',
+      ],
+      signature: '— Lethicia',
+    },
+    blocked: {
+      title: 'Obrigado pela honestidade.',
+      paragraphs: [
+        'Eu não perfuro menores de 18, sem exceção.',
+        'Quando você completar 18, eu vou estar aqui.',
+      ],
+    },
+    success: {
+      title: 'Fechou.',
+      paragraphs: [
+        'Cadastro atualizado, saúde checada, combinações alinhadas.',
+        'Agora eu sigo com a confirmação do seu horário e as orientações de cuidado, que chegam pelo WhatsApp.',
+        'Qualquer coisa antes do dia, me chama no (11) 91195-1349.',
+      ],
+    },
+    bodyRegion: {
+      title: 'Onde vai ser a perfuração?',
+      help: 'Só a região: orelha, nariz, boca, umbigo, mamilo. Se já souber o ponto exato (tragus, hélix, septo), melhor ainda. Preciso saber pra te perguntar certo sobre o local.',
+      placeholder: 'Ex.: hélix da orelha direita',
+      emptyError: 'Só a região: orelha, nariz, boca, umbigo…',
+    },
+    allergiesHelp:
+      'Pode ser a metal (níquel, bijuteria que irrita), látex, antisséptico, clorexidina, adesivo, antibiótico. Qualquer coisa que já te causou reação.',
+    medicationHelp: [
+      'Vale qualquer remédio de uso contínuo, mesmo que pareça simples.',
+      'Vale também remédio que você começou há pouco tempo, inclusive os de uso contínuo. Início recente pode pedir pra gente esperar um pouco.',
+    ],
+    skin: {
+      regionFallback: 'onde vai ser a perfuração',
+      help: 'Pergunto sobre queloide, cicatriz, machucado ou cirurgia recente, irritação, ou piercing antigo que deu problema naquele lugar. Qualquer coisa fora do normal na área.',
+    },
+    healthNotes: {
+      title:
+        'Tem alguma condição de saúde, infecção transmissível pelo sangue ou tratamento em curso que possa afetar cicatrização, sangramento ou risco de infecção?',
+      help: [
+        'Entra aqui doença autoimune, anemia, hemofilia, cirurgia recente perto do local, ou se você está se recuperando de alguma doença ou internação.',
+        'Pode ser texto livre. Fica restrito a mim e à Flag Haus.',
+      ],
+    },
+    substances: {
+      title:
+        'Nas 24 horas antes da perfuração, você pretende beber álcool ou usar alguma substância que afete a coagulação?',
+      help: 'Pergunto porque mexe com sangramento e com a cicatrização. E eu não atendo ninguém alcoolizado ou sob efeito de droga, pela sua segurança.',
+    },
+    // ── termo CONGELADO anamnese-piercing-v1-2026-12 (byte a byte) ──
+    procedure: {
+      title: 'Uma confirmação importante.',
+      intro: 'Eu entendo e concordo que:',
+      items: [
+        'Estou pedindo essa perfuração por escolha minha, sem pressão de ninguém.',
+        'A perfuração é feita sem anestesia. É normal sentir dor na hora e ter inchaço e sensibilidade nos primeiros dias.',
+        'A cicatrização pode levar de alguns meses a mais de um ano, dependendo do local, e depende do cuidado que eu tiver em casa.',
+        'Existem riscos conhecidos: inflamação, infecção se o cuidado pós não for seguido, reação alérgica, queloide, rejeição ou migração da joia.',
+        'Enquanto cicatriza, preciso evitar mar, piscina, cachoeira, rio e sauna.',
+        'As informações de saúde que dei aqui são verdadeiras.',
+        'A Lethicia pode adaptar, adiar ou recusar a perfuração se a minha anatomia ou a minha saúde indicarem risco, pela segurança dos dois lados.',
+        'Vou receber e seguir as orientações de cuidado depois do procedimento.',
+      ],
+      checkbox: 'Confirmo todas essas combinações',
+    },
+    healthConsent: {
+      title: 'Uma autorização separada, e ela é específica.',
+      paragraphs: [
+        'As informações de saúde que você acabou de me dar (alergias, medicação, condição de pele e o que mais tiver aparecido aqui) são dados sensíveis. A lei trata elas de um jeito diferente, e eu também.',
+        'Elas servem pra uma coisa só: decidir se dá pra perfurar com segurança, e como. Quem vê sou eu e a Flag Haus, o estúdio onde eu atendo e que guarda esse registro. Não vão pra lista de e-mail, não viram post, não vão pra lugar nenhum.',
+        'Ficam guardadas porque a vigilância sanitária pede registro do procedimento. Você pode pedir acesso, correção ou apagamento quando quiser, e revogar essa autorização também, no WhatsApp da Flag Haus (11) 97661-7569.',
+      ],
+      checkbox: 'Autorizo o uso das minhas informações de saúde pra isso',
+    },
+    imageFirst: {
+      title: 'Última coisa do consentimento, e essa é opcional.',
+      question:
+        'Posso usar fotos do trabalho finalizado no Instagram, portfólio e site, meus e da Flag Haus?',
+      note: 'Sem nome e sem marcação. Em piercing de orelha, nariz ou boca, parte do rosto pode aparecer na foto.',
+    },
+    motivation: {
+      title: 'O que te trouxe pra esse piercing?',
+      help: 'Pode ser uma fase, uma data, uma vontade antiga, um projeto de orelha que você vem montando. Pode ser nada disso e tá tudo bem. Se quiser contar, eu gosto de saber.',
+    },
+  },
+}
+
+// Tela de escolha (só quando o link vem sem ?servico=). Não é step numerado.
+const CHOICE_COPY = {
+  title: 'O que você vem fazer?',
+  help: 'As perguntas mudam um pouco de um pro outro.',
+  options: [
+    { value: 'tattoo', label: 'Tatuagem' },
+    { value: 'piercing', label: 'Piercing' },
+  ] satisfies { value: AnamneseService; label: string }[],
+}
+
+export function AnamneseForm({ initialService, getProfileAction, submitAction }: Props) {
+  const [state, setState] = useState<FormState>(() => ({
+    ...initialState,
+    service: initialService,
+    serviceDraft: initialService,
+    choosing: initialService === null,
+    choiceShown: initialService === null,
+    visibleSteps: initialService ? computeVisible('new', null, initialService) : ALL_STEPS,
+  }))
   const [isPending, startTransition] = useTransition()
+
+  // Fora da tela de escolha o serviço está sempre definido; o fallback só existe
+  // pra tipagem (na tela de escolha nada abaixo de COPY é renderizado).
+  const svc: AnamneseService = state.service ?? 'tattoo'
+  const c = COPY[svc]
 
   // uuid de idempotência gerado UMA vez, no mount. Reenvio do mesmo formulário
   // (retry, F5 no submit) reusa este id → a RPC detecta e não grava de novo.
   const [submissionId] = useState(() => crypto.randomUUID())
 
   const currentStep = state.visibleSteps[state.stepIndex]
-  const counter = `${state.stepIndex + 1} de ${state.visibleSteps.length}`
+  // Tela de escolha não é step numerado: sem contador.
+  const counter = state.choosing
+    ? ''
+    : `${state.stepIndex + 1} de ${state.visibleSteps.length}`
 
   useEffect(() => {
     if (typeof window !== 'undefined') window.scrollTo({ top: 0 })
-  }, [state.stepIndex, state.done])
+  }, [state.stepIndex, state.done, state.choosing])
 
   // Guarda síncrona contra submit duplo (Enter dobrado / Enter + clique).
   const submitLockRef = useRef(false)
@@ -256,7 +540,43 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       stepIndex: Math.min(s.stepIndex + 1, s.visibleSteps.length - 1),
     }))
   const back = () =>
-    setState((s) => ({ ...s, stepIndex: Math.max(s.stepIndex - 1, 0) }))
+    setState((s) =>
+      // Voltar da abertura só leva à tela de escolha se ela foi mostrada.
+      s.stepIndex === 0 && s.choiceShown
+        ? { ...s, choosing: true, serviceError: null }
+        : { ...s, stepIndex: Math.max(s.stepIndex - 1, 0) }
+    )
+
+  /**
+   * Confirma o serviço da tela de escolha. Trocar de serviço depois de já ter
+   * passado pelos termos zera os aceites: o texto aceito era o do outro ramo.
+   */
+  function handleServiceNext() {
+    const next = state.serviceDraft
+    if (!next) {
+      set({ serviceError: 'Escolhe uma opção pra seguir.' })
+      return
+    }
+    setState((s) => {
+      const changed = s.service !== null && s.service !== next
+      return {
+        ...s,
+        service: next,
+        choosing: false,
+        serviceError: null,
+        stepIndex: 0,
+        visibleSteps: computeVisible(s.mode, s.profile, next),
+        ...(changed
+          ? {
+              procedure_accepted: false,
+              health_accepted: false,
+              lgpd_accepted: false,
+              image_opt_in: imagePrefill(s.profile, next),
+            }
+          : {}),
+      }
+    })
+  }
 
   /** True quando returning e o campo do step já tem valor no banco. */
   function isFilled(step: number): boolean {
@@ -266,7 +586,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 13:
         return !!p.extra.document_type && !!p.extra.document_number
       case 17:
-        return p.image !== null
+        return imageConfirmable(p, svc)
       case 19:
         return !!p.name
       case 20:
@@ -299,7 +619,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       const r = await getProfileAction(state.phone, state.country)
       if (r.status === 'found') {
         const p = r.profile
-        const visible = computeVisible('returning', p)
+        const visible = computeVisible('returning', p, svc)
         const age = p.birth_date ? calculateAge(p.birth_date) : null
         const minor = age !== null && age < 18
         setState((s) => ({
@@ -329,17 +649,19 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
                 : 'no',
           // consentimentos por pessoa: pré-carrega a última resposta pra o
           // caminho de confirmação (§13). null = nunca respondeu → pergunta.
-          image_opt_in: p.image === null ? '' : p.image ? 'yes' : 'no',
+          // Piercing: só pré-carrega se a resposta foi dada na versão de piercing.
+          image_opt_in: imagePrefill(p, svc),
           marketing_opt_in: p.marketing === null ? '' : p.marketing ? 'yes' : 'no',
           phoneError: null,
         }))
       } else if (r.status === 'not_found') {
+        const visible = computeVisible('new', null, svc)
         setState((s) => ({
           ...s,
           mode: 'new',
           profile: null,
-          visibleSteps: ALL_STEPS,
-          stepIndex: ALL_STEPS.indexOf(2),
+          visibleSteps: visible,
+          stepIndex: visible.indexOf(2),
           phoneError: null,
         }))
       } else if (r.status === 'invalid_phone') {
@@ -385,7 +707,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
 
   function handleBodyRegionNext() {
     if (!state.body_region.trim()) {
-      set({ bodyError: 'Só a região — braço, costela, coxa, costas…' })
+      set({ bodyError: c.bodyRegion.emptyError })
       return
     }
     set({ bodyError: null })
@@ -455,7 +777,8 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
     }
     if (state.occupation.trim()) extra.occupation = state.occupation.trim()
     if (state.preferred_channel) extra.preferred_channel = state.preferred_channel
-    if (state.interests.trim()) extra.interests = state.interests.trim()
+    // Piercing não tem step 28: não grava interests (nem reenvia o que já tinha).
+    if (visible(28) && state.interests.trim()) extra.interests = state.interests.trim()
 
     // ── clinical (1 linha por sessão) ──
     const yn = (v: YN) => v === 'yes'
@@ -475,7 +798,8 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
     }
 
     // ── consents (append-only; a RPC amarra job_id por tipo) ──
-    const pv = POLICY_VERSION_ANAMNESE
+    // Versão do termo do serviço. A action reafirma a mesma regra no servidor.
+    const pv = anamnesePolicyVersionFor(svc)
     const consents: AnamnesePayload['consents'] = [
       { type: 'procedure', granted: true, policy_version: pv },
       { type: 'health', granted: true, policy_version: pv },
@@ -504,6 +828,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       birth_date: state.birth_date,
       mode: state.mode,
       source: 'form_anamnese',
+      service_type: svc, // artista NÃO vai: o servidor deriva pelo serviço
       name: state.name.trim() || null,
       email: state.email.trim() || null,
       lat: state.lat,
@@ -541,6 +866,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
   }
 
   function handleNext() {
+    if (state.choosing) return handleServiceNext()
     switch (currentStep) {
       case 1:
         return handlePhoneNext()
@@ -601,12 +927,10 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
   // ── Tela de bloqueio (menor de 18) — terminal, NENHUMA escrita ──
   if (state.blocked) {
     return (
-      <TerminalScreen title="Obrigado pela honestidade.">
-        <p>
-          A gente não tatua menores de 18, sem exceção. É o que a lei pede e o
-          que a gente acredita.
-        </p>
-        <p>Quando você completar 18, a gente vai estar aqui.</p>
+      <TerminalScreen title={c.blocked.title} signature={c.opening.signature}>
+        {c.blocked.paragraphs.map((t) => (
+          <p key={t}>{t}</p>
+        ))}
       </TerminalScreen>
     )
   }
@@ -614,19 +938,17 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
   // ── Tela de sucesso (copy 30 — Fechamento) ──
   if (state.done) {
     return (
-      <TerminalScreen title="Fechou.">
-        <p>Cadastro atualizado, saúde checada, combinações alinhadas.</p>
-        <p>
-          Agora a gente segue pra confirmação final da sessão e as orientações de
-          cuidado pré-tatuagem — chegam aqui pelo WhatsApp.
-        </p>
-        <p>Qualquer coisa antes do dia, me chama.</p>
+      <TerminalScreen title={c.success.title} signature={c.opening.signature}>
+        {c.success.paragraphs.map((t) => (
+          <p key={t}>{t}</p>
+        ))}
       </TerminalScreen>
     )
   }
 
-  const nextLabel =
-    currentStep === 0
+  const nextLabel = state.choosing
+    ? 'Continuar'
+    : currentStep === 0
       ? 'Bora'
       : currentStep === 2
         ? 'Seguir'
@@ -643,14 +965,34 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
   return (
     <StepShell
       counter={counter}
-      onBack={state.stepIndex > 0 ? back : undefined}
+      onBack={
+        !state.choosing && (state.stepIndex > 0 || state.choiceShown) ? back : undefined
+      }
       onNext={handleNext}
       nextLabel={nextLabel}
       nextDisabled={isPending}
     >
-      {renderStep()}
+      {state.choosing ? renderChoice() : renderStep()}
     </StepShell>
   )
+
+  // Tela de escolha do serviço (antes da abertura; fora da contagem de steps).
+  function renderChoice() {
+    return (
+      <div>
+        <h1 className={h1Cls}>{CHOICE_COPY.title}</h1>
+        <p className={mutedCls}>{CHOICE_COPY.help}</p>
+        <OptionPills
+          value={state.serviceDraft ?? ''}
+          onChange={(v) =>
+            set({ serviceDraft: v as AnamneseService, serviceError: null })
+          }
+          options={CHOICE_COPY.options}
+        />
+        {state.serviceError && <p className={errCls}>{state.serviceError}</p>}
+      </div>
+    )
+  }
 
   function renderStep() {
     switch (currentStep) {
@@ -658,16 +1000,13 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 0:
         return (
           <div>
-            <h1 className={h1Cls}>Antes da sua sessão.</h1>
-            <p className="mb-fh-4">
-              Tem algumas coisas que precisamos confirmar juntos antes do dia.
-            </p>
-            <p className="mb-fh-4">
-              Saúde, segurança, e os seus dados com a gente. Leva uns 3 a 5
-              minutos.
-            </p>
-            <p className="mb-fh-4">Pode fazer agora pelo celular mesmo.</p>
-            <p className="fh-lead mt-fh-6">— Julio</p>
+            <h1 className={h1Cls}>{c.opening.title}</h1>
+            {c.opening.paragraphs.map((t) => (
+              <p key={t} className="mb-fh-4">
+                {t}
+              </p>
+            ))}
+            <p className="fh-lead mt-fh-6">{c.opening.signature}</p>
           </div>
         )
 
@@ -733,18 +1072,15 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 4:
         return (
           <div>
-            <h2 className={h2Cls}>Onde vai ser a tatuagem?</h2>
-            <p className={mutedCls}>
-              Só a região — braço, costela, coxa, costas. Preciso saber pra te
-              perguntar certo sobre a pele.
-            </p>
+            <h2 className={h2Cls}>{c.bodyRegion.title}</h2>
+            <p className={mutedCls}>{c.bodyRegion.help}</p>
             <Input
               className={fieldCls}
               label="Região do corpo"
               type="text"
               value={state.body_region}
               onChange={(e) => set({ body_region: e.target.value, bodyError: null })}
-              placeholder="Ex.: antebraço esquerdo"
+              placeholder={c.bodyRegion.placeholder}
               error={state.bodyError ?? undefined}
             />
           </div>
@@ -755,10 +1091,7 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
         return (
           <div>
             <h2 className={h2Cls}>Você tem alguma alergia conhecida?</h2>
-            <p className={mutedCls}>
-              Pode ser a látex, antisséptico, anestésico, antibiótico, metal,
-              pigmento, adesivo — qualquer coisa que já te causou reação.
-            </p>
+            <p className={mutedCls}>{c.allergiesHelp}</p>
             <OptionPills
               value={state.has_allergies}
               onChange={(v) => set({ has_allergies: v as YN, allergiesError: null })}
@@ -785,9 +1118,11 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
         return (
           <div>
             <h2 className={h2Cls}>Você toma alguma medicação no dia a dia?</h2>
-            <p className={mutedCls}>
-              Vale qualquer remédio de uso contínuo, mesmo que pareça simples.
-            </p>
+            {c.medicationHelp.map((t) => (
+              <p key={t} className={mutedCls}>
+                {t}
+              </p>
+            ))}
             <OptionPills
               value={state.takes_medication}
               onChange={(v) => set({ takes_medication: v as YN, medicationError: null })}
@@ -832,12 +1167,9 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
         return (
           <div>
             <h2 className={h2Cls}>
-              Como está a pele em {state.body_region.trim() || 'onde vai ser a tatuagem'}?
+              Como está a pele em {state.body_region.trim() || c.skin.regionFallback}?
             </h2>
-            <p className={mutedCls}>
-              Pergunto sobre psoríase, eczema, vitiligo, machucado recente, queloide
-              de outra tatuagem, qualquer coisa fora do normal naquela área.
-            </p>
+            <p className={mutedCls}>{c.skin.help}</p>
             <OptionPills
               value={state.has_skin_condition}
               onChange={(v) => set({ has_skin_condition: v as YN, skinError: null })}
@@ -888,14 +1220,12 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 10:
         return (
           <div>
-            <h2 className={h2Cls}>
-              Tem alguma condição de saúde, infecção transmissível pelo sangue, ou
-              tratamento em curso que possa afetar cicatrização, sangramento, risco
-              de infecção, ou que peça acompanhamento médico antes de tatuar?
-            </h2>
-            <p className={mutedCls}>
-              Pode ser texto livre. Tudo que você me contar fica entre a gente.
-            </p>
+            <h2 className={h2Cls}>{c.healthNotes.title}</h2>
+            {c.healthNotes.help.map((t) => (
+              <p key={t} className={mutedCls}>
+                {t}
+              </p>
+            ))}
             <Textarea
               className={fieldCls}
               value={state.health_notes}
@@ -909,14 +1239,8 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 11:
         return (
           <div>
-            <h2 className={h2Cls}>
-              Nas últimas 24 horas antes da sessão, você pretende beber álcool ou
-              usar alguma substância que afete coagulação?
-            </h2>
-            <p className={mutedCls}>
-              Pergunto porque mexe com sangramento, sensação na hora e qualidade da
-              cicatrização.
-            </p>
+            <h2 className={h2Cls}>{c.substances.title}</h2>
+            <p className={mutedCls}>{c.substances.help}</p>
             <OptionPills
               value={state.recent_substances}
               onChange={(v) => set({ recent_substances: v, substancesError: null })}
@@ -995,30 +1319,21 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
           </div>
         )
 
-      // 14 — Consentimento do procedimento (texto congelado — legal/anamnese_v1)
+      // 14 — Consentimento do procedimento (texto congelado do termo do serviço)
       case 14:
         return (
           <div>
-            <h2 className={h2Cls}>Uma confirmação importante.</h2>
+            <h2 className={h2Cls}>{c.procedure.title}</h2>
             <Card className="my-fh-5">
-              <p className="mb-fh-4">Eu entendo e concordo que:</p>
+              <p className="mb-fh-4">{c.procedure.intro}</p>
               <ul className={listCls}>
-                <li>Estou pedindo essa tatuagem por escolha minha, sem pressão de ninguém.</li>
-                <li>Tatuagem é permanente. Pode precisar de retoque depois de cicatrizada.</li>
-                <li>
-                  Existem riscos conhecidos: cicatrização variável, reação alérgica
-                  rara, infecção se o cuidado pós não for seguido.
-                </li>
-                <li>As informações de saúde que dei aqui são verdadeiras.</li>
-                <li>
-                  O Julio pode adiar ou recusar a sessão se identificar algum risco
-                  — pela segurança dos dois lados.
-                </li>
-                <li>Vou receber e seguir as orientações de cuidado depois da sessão.</li>
+                {c.procedure.items.map((t) => (
+                  <li key={t}>{t}</li>
+                ))}
               </ul>
               <div className="mt-fh-4 pt-fh-4 border-t border-fh-subtle">
                 <Checkbox
-                  label="Confirmo todas essas combinações"
+                  label={c.procedure.checkbox}
                   checked={state.procedure_accepted}
                   onChange={(e) =>
                     set({ procedure_accepted: e.target.checked, procedureError: null })
@@ -1034,27 +1349,14 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 15:
         return (
           <div>
-            <h2 className={h2Cls}>Uma autorização separada, e ela é específica.</h2>
+            <h2 className={h2Cls}>{c.healthConsent.title}</h2>
             <Card accent className="my-fh-5 flex flex-col gap-fh-4">
-              <p>
-                As informações de saúde que você acabou de me dar — alergias,
-                medicação, condição de pele, e o que mais tiver aparecido aqui — são
-                dados sensíveis. A lei trata elas de um jeito diferente, e eu também.
-              </p>
-              <p>
-                Elas servem pra uma coisa só: decidir se dá pra tatuar com segurança,
-                e como. Não vão pra lista de e-mail, não viram post, não vão pra
-                lugar nenhum.
-              </p>
-              <p>
-                Ficam guardadas porque a vigilância sanitária pede registro do
-                procedimento. Você pode pedir acesso, correção ou apagamento quando
-                quiser — e revogar essa autorização também, falando comigo no
-                WhatsApp (11) 97661-7569.
-              </p>
+              {c.healthConsent.paragraphs.map((t) => (
+                <p key={t}>{t}</p>
+              ))}
               <div className="pt-fh-4 border-t border-fh-subtle">
                 <Checkbox
-                  label="Autorizo o uso das minhas informações de saúde pra isso"
+                  label={c.healthConsent.checkbox}
                   checked={state.health_accepted}
                   onChange={(e) =>
                     set({ health_accepted: e.target.checked, healthConsentError: null })
@@ -1122,12 +1424,9 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
         }
         return (
           <div>
-            <h2 className={h2Cls}>Última coisa do consentimento — e essa é opcional.</h2>
-            <p className="mb-fh-4">
-              Posso usar fotos do trabalho finalizado no Instagram, portfólio e site
-              da Flag Haus?
-            </p>
-            <p className={mutedCls}>Sem rosto, sem identificação — só a tatuagem.</p>
+            <h2 className={h2Cls}>{c.imageFirst.title}</h2>
+            <p className="mb-fh-4">{c.imageFirst.question}</p>
+            <p className={mutedCls}>{c.imageFirst.note}</p>
             <OptionPills
               value={state.image_opt_in}
               onChange={(v) => set({ image_opt_in: v as YN, imageError: null })}
@@ -1438,12 +1737,8 @@ export function AnamneseForm({ getProfileAction, submitAction }: Props) {
       case 29:
         return (
           <div>
-            <h2 className={h2Cls}>O que te trouxe pra essa tatuagem?</h2>
-            <p className={mutedCls}>
-              Pode ser uma fase, uma data, algo que você sempre quis, uma ideia que
-              veio agora. Pode ser nada disso e tá tudo bem também. Se quiser contar,
-              é uma das partes mais legais do processo pra mim.
-            </p>
+            <h2 className={h2Cls}>{c.motivation.title}</h2>
+            <p className={mutedCls}>{c.motivation.help}</p>
             <Textarea
               className={fieldCls}
               value={state.motivation}
