@@ -603,7 +603,12 @@ create table "public"."jobs" (
   "deleted_at" timestamp with time zone,
   "scheduled_at" timestamp with time zone,
   "service_type" text default 'tattoo'::text not null,
-  "artist" text default 'julio'::text not null
+  "artist" text default 'julio'::text not null,
+  "session_number" integer,
+  "session_total" integer,
+  "parent_job_id" uuid,
+  "deposit_amount" numeric,
+  "deposit_kept" boolean default false not null
 );
 
 create table "public"."lifecycle_transitions" (
@@ -689,9 +694,15 @@ alter table "public"."events" add constraint "events_has_identifier" CHECK (((pe
 alter table "public"."identity_links" add constraint "identity_links_pkey" PRIMARY KEY (id);
 alter table "public"."identity_links" add constraint "identity_links_anonymous_id_not_blank" CHECK ((length(TRIM(BOTH FROM anonymous_id)) > 0));
 alter table "public"."jobs" add constraint "jobs_pkey" PRIMARY KEY (id);
+alter table "public"."jobs" add constraint "jobs_deposit_amount_non_negative" CHECK (((deposit_amount IS NULL) OR (deposit_amount >= (0)::numeric)));
+alter table "public"."jobs" add constraint "jobs_deposit_kept_valid" CHECK (((NOT deposit_kept) OR ((status = 'cancelled'::job_status) AND (deposit_amount IS NOT NULL) AND (deposit_amount > (0)::numeric))));
 alter table "public"."jobs" add constraint "jobs_final_price_non_negative" CHECK (((final_price IS NULL) OR (final_price >= (0)::numeric)));
+alter table "public"."jobs" add constraint "jobs_parent_not_self" CHECK (((parent_job_id IS NULL) OR (parent_job_id <> id)));
+alter table "public"."jobs" add constraint "jobs_parent_requires_session" CHECK (((parent_job_id IS NULL) OR ((session_number IS NOT NULL) AND (session_number >= 2))));
 alter table "public"."jobs" add constraint "jobs_quoted_price_non_negative" CHECK (((quoted_price IS NULL) OR (quoted_price >= (0)::numeric)));
 alter table "public"."jobs" add constraint "jobs_service_type_check" CHECK ((service_type = ANY (ARRAY['tattoo'::text, 'piercing'::text])));
+alter table "public"."jobs" add constraint "jobs_session_number_positive" CHECK (((session_number IS NULL) OR (session_number >= 1)));
+alter table "public"."jobs" add constraint "jobs_session_total_valid" CHECK (((session_total IS NULL) OR ((session_number IS NOT NULL) AND (parent_job_id IS NULL) AND (session_total >= session_number))));
 alter table "public"."jobs" add constraint "jobs_size_non_negative" CHECK (((size_cm IS NULL) OR (size_cm >= (0)::numeric)));
 alter table "public"."lifecycle_transitions" add constraint "lifecycle_transitions_pkey" PRIMARY KEY (id);
 alter table "public"."lifecycle_transitions" add constraint "lifecycle_transitions_stages_differ" CHECK (((from_stage IS NULL) OR (from_stage <> to_stage)));
@@ -715,6 +726,7 @@ alter table "public"."customer_segments_snapshot" add constraint "customer_segme
 alter table "public"."events" add constraint "events_job_id_fkey" FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE SET NULL;
 alter table "public"."events" add constraint "events_person_id_fkey" FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE SET NULL;
 alter table "public"."identity_links" add constraint "identity_links_person_id_fkey" FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE CASCADE;
+alter table "public"."jobs" add constraint "jobs_parent_job_id_fkey" FOREIGN KEY (parent_job_id) REFERENCES jobs(id) ON DELETE RESTRICT;
 alter table "public"."jobs" add constraint "jobs_person_id_fkey" FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE RESTRICT;
 alter table "public"."lifecycle_transitions" add constraint "lifecycle_transitions_person_id_fkey" FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE CASCADE;
 alter table "public"."motivations" add constraint "motivations_job_id_fkey" FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE SET NULL;
@@ -741,6 +753,7 @@ CREATE UNIQUE INDEX identity_links_anonymous_id_unique ON public.identity_links 
 CREATE INDEX identity_links_person_id_idx ON public.identity_links USING btree (person_id);
 CREATE INDEX jobs_executed_at_idx ON public.jobs USING btree (executed_at DESC) WHERE ((deleted_at IS NULL) AND (executed_at IS NOT NULL));
 CREATE INDEX jobs_person_id_idx ON public.jobs USING btree (person_id) WHERE (deleted_at IS NULL);
+CREATE UNIQUE INDEX jobs_session_unique ON public.jobs USING btree (parent_job_id, session_number) WHERE ((parent_job_id IS NOT NULL) AND (deleted_at IS NULL));
 CREATE INDEX jobs_status_idx ON public.jobs USING btree (status) WHERE (deleted_at IS NULL);
 CREATE UNIQUE INDEX jobs_submission_id_unique ON public.jobs USING btree (((extra_data ->> 'submission_id'::text))) WHERE ((extra_data ? 'submission_id'::text) AND (deleted_at IS NULL));
 CREATE INDEX lifecycle_transitions_person_id_idx ON public.lifecycle_transitions USING btree (person_id, changed_at DESC);

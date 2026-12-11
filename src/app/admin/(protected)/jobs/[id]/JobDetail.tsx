@@ -2,8 +2,23 @@
 
 import { useState, useTransition } from 'react'
 import { updateJob, type UpdateJobInput } from '@/app/actions/admin-jobs'
-import { JOB_STATUSES, type JobStatus } from '@/lib/domain/job-status'
+import type { JobStatus } from '@/lib/domain/job-status'
+import {
+  DEPOSIT_LOST,
+  JOB_OUTCOME_OPTIONS,
+  outcomeFromJob,
+  outcomeToJob,
+  type JobOutcome,
+} from '@/lib/domain/job-outcome'
 import { Button, Input, Select, Textarea } from '@/components/ui'
+import {
+  sessionFormKey,
+  sessionFromForm,
+  type SessionFormState,
+  type SessionHeadOption,
+} from '@/lib/domain/job-session'
+// Mesmo bloco do Novo job: um formulário de sessão só, para os dois lugares.
+import { SessionFields } from '../../people/[id]/NewJob'
 
 /**
  * Bloco editável do detalhe do job (#4c §4). Mesmo padrão da fila (#4b): estado
@@ -11,22 +26,21 @@ import { Button, Input, Select, Textarea } from '@/components/ui'
  * numa chamada. O servidor decide carimbos e auditoria.
  */
 
-const STATUS_LABELS: Record<JobStatus, string> = {
-  quoted: 'A orçar',
-  confirmed: 'Confirmado',
-  executed: 'Executado',
-  cancelled: 'Cancelado',
-  no_response: 'Sem resposta',
-}
-
 export type JobEditable = {
   status: JobStatus
+  /** Com `status` cancelled, vira "Sinal perdido" no seletor. */
+  depositKept: boolean
   quotedPrice: number | null
   finalPrice: number | null
+  depositAmount: number | null
   bodyRegion: string | null
   description: string | null
   style: string | null
   sizeCm: number | null
+  /** "YYYY-MM-DDTHH:mm" no relógio de São Paulo; '' quando não há data. */
+  scheduledAt: string
+  /** Sessão X de Y. Para filha, `total` já vem com o Y da cabeça. */
+  session: SessionFormState
 }
 
 function numToStr(n: number | null): string {
@@ -49,40 +63,53 @@ function parseNum(raw: string, positive: boolean): NumParse {
 export function JobDetail({
   jobId,
   initial,
+  sessionHeads,
 }: {
   jobId: string
   initial: JobEditable
+  /** Jobs da mesma pessoa que podem ser sessão 1 (sem este). */
+  sessionHeads: SessionHeadOption[]
 }) {
-  const [status, setStatus] = useState<JobStatus>(initial.status)
+  const initialOutcome = outcomeFromJob(initial.status, initial.depositKept)
+  const [outcome, setOutcome] = useState<JobOutcome>(initialOutcome)
   const [quotedPrice, setQuotedPrice] = useState(numToStr(initial.quotedPrice))
   const [finalPrice, setFinalPrice] = useState(numToStr(initial.finalPrice))
+  const [depositAmount, setDepositAmount] = useState(numToStr(initial.depositAmount))
   const [bodyRegion, setBodyRegion] = useState(strToNull(initial.bodyRegion))
   const [description, setDescription] = useState(strToNull(initial.description))
   const [style, setStyle] = useState(strToNull(initial.style))
   const [sizeCm, setSizeCm] = useState(numToStr(initial.sizeCm))
+  const [scheduledAt, setScheduledAt] = useState(initial.scheduledAt)
+  const [session, setSession] = useState(initial.session)
 
   // Baseline = último valor salvo. Após salvar, vira o novo atual.
   const [base, setBase] = useState({
-    status: initial.status,
+    outcome: initialOutcome,
     quotedPrice: numToStr(initial.quotedPrice),
     finalPrice: numToStr(initial.finalPrice),
+    depositAmount: numToStr(initial.depositAmount),
     bodyRegion: strToNull(initial.bodyRegion),
     description: strToNull(initial.description),
     style: strToNull(initial.style),
     sizeCm: numToStr(initial.sizeCm),
+    scheduledAt: initial.scheduledAt,
+    session: initial.session,
   })
 
   const [error, setError] = useState<string | null>(null)
   const [saving, startSaving] = useTransition()
 
   const dirty =
-    status !== base.status ||
+    outcome !== base.outcome ||
     quotedPrice.trim() !== base.quotedPrice.trim() ||
     finalPrice.trim() !== base.finalPrice.trim() ||
+    depositAmount.trim() !== base.depositAmount.trim() ||
     bodyRegion.trim() !== base.bodyRegion.trim() ||
     description.trim() !== base.description.trim() ||
     style.trim() !== base.style.trim() ||
-    sizeCm.trim() !== base.sizeCm.trim()
+    sizeCm.trim() !== base.sizeCm.trim() ||
+    scheduledAt !== base.scheduledAt ||
+    sessionFormKey(session) !== sessionFormKey(base.session)
 
   function handleSave() {
     if (!dirty || saving) return
@@ -90,7 +117,18 @@ export function JobDetail({
 
     const payload: UpdateJobInput = { jobId }
 
-    if (status !== base.status) payload.status = status
+    // A escolha de tela vira colunas reais aqui; a chave de "Sinal perdido"
+    // não sai deste componente.
+    if (outcome !== base.outcome) {
+      const next = outcomeToJob(outcome)
+      if (next.status !== outcomeToJob(base.outcome).status) payload.status = next.status
+      if (outcome === DEPOSIT_LOST) payload.depositKept = true
+      // Saindo de sinal perdido: false explícito (inclusive para Cancelado,
+      // onde o status não muda e a action não limparia a marca sozinha).
+      else if (base.outcome === DEPOSIT_LOST) payload.depositKept = false
+    }
+    // Mesma chamada que status e preço: remarcar e dar baixa é um Salvar só.
+    if (scheduledAt !== base.scheduledAt) payload.scheduledAt = scheduledAt || null
 
     if (quotedPrice.trim() !== base.quotedPrice.trim()) {
       const p = parseNum(quotedPrice, false)
@@ -102,6 +140,15 @@ export function JobDetail({
       if (!p.ok) return setError('Preço final inválido.')
       payload.finalPrice = p.value
     }
+    if (depositAmount.trim() !== base.depositAmount.trim()) {
+      const p = parseNum(depositAmount, false)
+      if (!p.ok) return setError('Valor do sinal inválido.')
+      payload.depositAmount = p.value
+    }
+    if (outcome === DEPOSIT_LOST) {
+      const p = parseNum(depositAmount, false)
+      if (!p.ok || p.value === null || p.value <= 0) return setError('Informa o valor do sinal.')
+    }
     if (sizeCm.trim() !== base.sizeCm.trim()) {
       const p = parseNum(sizeCm, true)
       if (!p.ok) return setError('Tamanho inválido (deve ser maior que zero).')
@@ -111,17 +158,32 @@ export function JobDetail({
     if (description.trim() !== base.description.trim()) payload.description = description
     if (style.trim() !== base.style.trim()) payload.style = style
 
+    // Sessão vai inteira quando qualquer parte dela mudou: a action precisa de
+    // X, Y e pai juntos para validar e rotear o Y para a cabeça.
+    if (sessionFormKey(session) !== sessionFormKey(base.session)) {
+      if (!session.enabled) {
+        payload.session = null
+      } else {
+        const s = sessionFromForm(session)
+        if (!s.ok) return setError(s.error)
+        payload.session = s.value
+      }
+    }
+
     startSaving(async () => {
       const res = await updateJob(payload)
       if (res.status === 'ok') {
         setBase({
-          status,
+          outcome,
           quotedPrice: quotedPrice.trim(),
           finalPrice: finalPrice.trim(),
+          depositAmount: depositAmount.trim(),
           bodyRegion: bodyRegion.trim(),
           description: description.trim(),
           style: style.trim(),
           sizeCm: sizeCm.trim(),
+          scheduledAt,
+          session,
         })
         setError(null)
       } else {
@@ -138,10 +200,26 @@ export function JobDetail({
     <div className="flex flex-col gap-fh-4">
       <Select
         label="Status"
-        value={status}
+        value={outcome}
         disabled={saving}
-        onChange={(e) => setStatus(e.target.value as JobStatus)}
-        options={JOB_STATUSES.map((s) => ({ value: s, label: STATUS_LABELS[s] }))}
+        onChange={(e) => setOutcome(e.target.value as JobOutcome)}
+        options={JOB_OUTCOME_OPTIONS}
+      />
+
+      <Input
+        label="Data da sessão"
+        type="datetime-local"
+        helperText="Horário de Brasília."
+        value={scheduledAt}
+        disabled={saving}
+        onChange={(e) => setScheduledAt(e.target.value)}
+      />
+
+      <SessionFields
+        value={session}
+        heads={sessionHeads}
+        disabled={saving}
+        onChange={setSession}
       />
 
       <div className="grid grid-cols-2 gap-fh-4">
@@ -164,6 +242,22 @@ export function JobDetail({
           value={finalPrice}
           disabled={saving}
           onChange={(e) => setFinalPrice(e.target.value)}
+        />
+      </div>
+
+      {/* Sinal sempre visível, não só no "Sinal perdido": é lançado em qualquer
+          job. Em executado é só informativo — o Final já é o total pago, e
+          nada aqui soma os dois. */}
+      <div className="grid grid-cols-2 gap-fh-4">
+        <Input
+          label="Sinal"
+          prefix="R$"
+          type="text"
+          inputMode="decimal"
+          placeholder="—"
+          value={depositAmount}
+          disabled={saving}
+          onChange={(e) => setDepositAmount(e.target.value)}
         />
       </div>
 

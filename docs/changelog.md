@@ -1309,3 +1309,159 @@ antes de qualquer linha de código.
   versiona; de-para é o artefato)
 
 ---
+
+## 2026-12-11 — CRM: remarcar sessão, sessão X de Y e sinal perdido (dez/2026, itens 1–3)
+
+### A agenda do Julio para de mentir pro CRM
+
+Três pedidos do Julio na reunião de 08/12, resolvidos em cima da mesma action:
+remarcar e dar baixa num Salvar só, contar as sessões de um projeto e registrar
+o sinal que ficou quando o cliente sumiu. Nenhum status novo: `job_status` segue
+com os cinco valores e os 84 jobs existentes não mudam de comportamento. Código:
+8 arquivos alterados (+1.204 −121) e 2 novos (204 linhas).
+
+### Adicionado
+
+- **Remarcar sessão (`updateJob` + detalhe do job):** `scheduledAt` entra no
+  `updateJob` (string de `datetime-local` em horário de São Paulo, `null` limpa,
+  ausente não mexe). Comparação por instante, não por texto (PostgREST devolve
+  `+00:00`, `toISOString` devolve `Z`). Histórico em
+  `jobs.extra_data.reschedules`, array de `{from, to, at, by, source}` gravado
+  no MESMO update; a data original é sempre `reschedules[0].from`. Só gera
+  entrada quando havia data e ela mudou: nulo virando data é agendar, não
+  remarcar. `reschedules` que não seja array (ou `extra_data` que não seja
+  objeto) recusa a gravação em vez de sobrescrever. Guarda de concorrência por
+  `updated_at` apenas quando o update escreve `extra_data`. Detalhe do job
+  ganha o campo "Data da sessão" e as linhas "Data original da sessão" e
+  "Remarcações". `format.ts` ganha `spDateTimeLocal` (instante → relógio de SP).
+- **Sessão X de Y:** checkbox "Mais de uma sessão" no Novo job e no detalhe;
+  marcado, libera "Sessão X de Y" e, com X ≥ 2, "Continuação de" (jobs da mesma
+  pessoa que podem ser cabeça, ou "Sessão anterior não está no CRM"). Ligar a
+  sessão 2 a um job que era sessão única promove ele a sessão 1 sozinho, com
+  evento `admin.job_updated` de `reason: 'linked_session'` no job da cabeça. O
+  "de Y" é editável em qualquer sessão e a action grava na cabeça. Bloco
+  "Projeto" no detalhe lista as sessões com data, status e valor, e soma os
+  executados. Rótulo curto ("2/3", ou "3" com total em aberto) no Funil e na
+  ficha.
+- **Sinal perdido:** campo "Sinal" no Novo job, no detalhe e no Funil. O
+  seletor de Status ganha a opção "Sinal perdido", que NÃO é status: grava
+  `status='cancelled'` + `deposit_kept=true`. No Funil, com a opção escolhida,
+  o campo de valor da linha vira "Sinal" já preenchido, e um Salvar manda
+  cancelado, marca e valor. Reabrir o job zera a marca no mesmo update. Etiqueta
+  "Sinal perdido" com o valor na ficha e no bloco Projeto.
+- **`src/lib/domain/job-session.ts` e `job-outcome.ts`:** módulos sem diretiva
+  (mesmo motivo do `job-status.ts`). O primeiro tem os rótulos de sessão e o
+  predicado `canBeSessionHead`; o segundo é a única tabela de rótulos de status
+  e o mapeamento escolha de tela ↔ (`status`, `deposit_kept`). A chave de UI
+  `ui_deposit_lost` nunca chega à action, a `events` nem ao banco.
+- **Banco (3 migrations via MCP, de-para aprovado em chat, Decisão #038):**
+  `add_job_sessions` cria `jobs.session_number`, `session_total` e
+  `parent_job_id` (FK `jobs`, `ON DELETE RESTRICT`), 4 checks e o índice único
+  parcial `jobs_session_unique (parent_job_id, session_number)`.
+  `add_job_deposit` cria `jobs.deposit_amount` e `deposit_kept` com 2 checks.
+  `fix_job_deposit_kept_null_amount` corrige o segundo check (ver "Corrigido na
+  esteira"). Views e RPCs intactas. Snapshot `docs/db/schema.sql` regenerado por
+  `npm run moas` no fechamento.
+
+### Alterado
+
+- As cópias de `STATUS_LABELS` no Funil, na ficha e no detalhe saem; todas as
+  telas leem de `job-outcome.ts`.
+- Novo job: "Estilo" foi para linha própria, abrindo o par "Preço orçado" +
+  "Sinal".
+
+### Validado
+
+- **Banco, casos proibidos e permitidos em bloco com rollback por caso:**
+  sessões 9 de 9 (sessão 0, pai igual a si, pai sem número, pai como sessão 1,
+  total na filha, total menor que o número e duas "sessão 2" no mesmo pai
+  bloqueiam; cabeça 1 de 2 + filha e sessão 3 com total em aberto passam);
+  sinal 8 de 8 depois da correção. 84 jobs com as colunas novas nulas/falsas e
+  `v_admin_cadastros` com as mesmas 96 linhas antes e depois.
+- **Item 1 pela tela, com prova por SQL a cada passo:** correção real do job
+  `01a1cb8a…` (sessão de 28/11 feita em 08/12): `scheduled_at` em 08/12 14h SP,
+  1 entrada em `reschedules`, `executed_at` e status intactos, 1 evento com as
+  duas datas, tela atualizada sem recarregar. Em pessoa de teste: remarcar +
+  Executado + preço final num Salvar (3 campos, 1 evento, 1 entrada); editar só
+  a descrição não toca em data nem histórico; pôr data em job sem data não gera
+  entrada; as 3 chaves de backfill sobrevivem à remarcação.
+- **Item 2 pela tela:** job criado sem o checkbox nasce com as 3 colunas nulas;
+  sessão 2 de 3 ligada a ele promove a cabeça (1 de 3, evento `linked_session`
+  com o id real da filha, uuid v7); "de 4" editado na filha grava na cabeça e a
+  filha segue com `session_total` nulo; sessão 3 sem pai e sem total mostra
+  "Sessão 3". Recusas com mensagem legível: sessão 2 duplicada, total menor que
+  o número, desmarcar cabeça com filha, total da cabeça abaixo da maior filha.
+  Bloco Projeto com as duas sessões e R$ 0,00 na sessão já paga.
+- **Item 3 pela tela:** sinal de 100 na criação; "Sinal perdido" no Funil em um
+  Salvar (cancelado, marca, `cancelled_at`, job sai da fila); sem valor dá erro
+  na linha e no detalhe, nada gravado; reabrir zera a marca e mantém o valor;
+  "Cancelado" comum não liga a marca; baixa com final 500 e sinal 100 deixa 500
+  na tela; remarcar + sinal perdido no mesmo Salvar grava os dois (1 entrada em
+  `reschedules`).
+- **Regressão:** Funil (8 jobs reais na fila), Cadastros e Calendário abrem
+  iguais; console sem erro. Pessoas de teste, jobs e eventos apagados ao fim;
+  a única alteração de dado real é a correção do job `01a1cb8a…`.
+- Codinho: typecheck e lint limpos nos arquivos tocados em cada item.
+
+### Corrigido na esteira
+
+- **Check que deixava passar NULL (erro do Claudinho, pego no próprio teste):**
+  `jobs_deposit_kept_valid` comparava `deposit_amount > 0`; com o valor nulo o
+  Postgres avalia o check como desconhecido e aceita. Sinal retido sem valor
+  passava. Corrigido com `deposit_amount is not null and …` em migration
+  própria e retestado.
+- **Id do job novo gerado na aplicação (decisão do Codinho, revertida):** para o
+  evento da cabeça citar a filha, o `createJob` gerava o id antes do insert. Os
+  ids do projeto são uuid v7 do banco. Ajuste: o evento `linked_session` é
+  gravado depois do insert da filha, com o id devolvido.
+- **Furo da instrução tapado pelo Codinho:** a regra "total da cabeça ≥ maior
+  filha" só existia no caminho com pai; ele estendeu para a edição da própria
+  cabeça.
+- **Leitura errada do caso real (Claudinho):** o primeiro de-para tratava um
+  cliente de novembro como projeto de 3 etapas; a transcrição da reunião mostrou
+  peça única + projeto de 2 sessões com a segunda já paga. Daí a regra de
+  `final_price` 0 válido e visível.
+
+### Comportamentos documentados (não são bugs)
+
+- `executed_at` continua sendo a hora do clique. Em 54 dos 72 jobs executados o
+  dia dele difere do dia de `scheduled_at`; outubro tem 37 jobs por
+  `executed_at` e 15 por data da sessão (22 lançamentos históricos feitos em
+  04/10). Quem responde "quando foi" é `scheduled_at` (Decisão #039).
+- `at` de `reschedules` vem do relógio do servidor da aplicação; em localhost
+  pode divergir de `updated_at` (50 s no teste).
+- Job cancelado que é reaberto e executado mantém `cancelled_at` carimbado:
+  carimbo é fato histórico, regra anterior a esta entrega.
+- Ligar uma sessão escreve em duas linhas sem transação, cabeça primeiro. Se a
+  segunda falhar sobra uma "sessão 1" sem filhas, que é estado válido
+  (Decisão #040).
+- Sinal de job executado é informativo: `final_price` já é o total pago.
+
+### Pendências reconhecidas
+
+- β rodado em localhost contra o banco de produção; falta o smoke pós-deploy.
+- Duas recusas do servidor conferidas só por leitura de código, porque a tela
+  não oferece o caminho: pai de outra pessoa e pai que já é filha.
+- 390 px não conferido nesta rodada; altura da linha do Funil na troca
+  "Preço final" → "Sinal" inconclusiva (o botão Salvar aparece no mesmo gesto).
+- Ficha: job com sinal perdido mostra o orçado à direita do sinal (R$ 80 ao
+  lado de R$ 300 no teste). Nada soma os dois, mas pode confundir.
+- Remarcar é manual: não existe vínculo job ↔ `calendar_events`, então a data
+  é redigitada. `source` do histórico já reserva o valor `'calendar'`.
+- Dados reais sem backfill: 3 projetos multi-sessão hoje ligados só pelo texto
+  da descrição e 2 jobs `confirmed` com sessão vencida ficam para o Julio
+  ajustar pela tela.
+- Receita mensal: a regra nova (mês pela data da sessão; sinais retidos em
+  linha separada) ainda não foi aplicada na review; outubro e novembro precisam
+  ser relidos.
+- README "Status atual" e "Estrutura do repo" defasados; não tocados aqui.
+- Herdadas: `npm run moas` não exporta comments de coluna (as 5 colunas novas
+  têm comment no banco); 4 erros de ESLint fora do escopo, `CadastroForm` entre eles. As
+  demais pendências da entrada de 23/08 não foram reavaliadas nesta rodada.
+
+### Decisões relacionadas
+
+- #039 (data da sessão e histórico de remarcação) · #040 (sessão X de Y: a
+  sessão 1 é a cabeça) · #041 (sinal perdido é exibição, não status)
+
+---

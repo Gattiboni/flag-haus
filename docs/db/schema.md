@@ -596,13 +596,25 @@ Cada orçamento/trabalho/cancelamento do Flag Haus. status discrimina o estado a
 | 18 | scheduled_at | timestamp with time zone | sim |  | Data/hora da sessão. Distinto dos carimbos de transição (confirmed_at etc.). |
 | 19 | service_type | text | não | 'tattoo'::text |  |
 | 20 | artist | text | não | 'julio'::text |  |
+| 21 | session_number | integer | sim |  | Número da sessão no projeto. NULL = sessão única. |
+| 22 | session_total | integer | sim |  | Total de sessões previsto. Só na cabeça do projeto (parent_job_id NULL). NULL = em aberto. |
+| 23 | parent_job_id | uuid | sim |  | Sessão 1 (cabeça) do projeto. Preenchido só nas sessões >= 2. Total do projeto = soma das sessões. |
+| 24 | deposit_amount | numeric | sim |  | Sinal pago pelo cliente. Informativo em job executado (final_price já inclui). Nunca somar com final_price. |
+| 25 | deposit_kept | boolean | não | false | Sinal retido: cliente sumiu ou cancelou em cima da hora. Só com status cancelled e deposit_amount > 0. Receita de sinais = soma de deposit_amount onde deposit_kept. |
 
 **Constraints**
 
+- `jobs_deposit_amount_non_negative` — CHECK (((deposit_amount IS NULL) OR (deposit_amount >= (0)::numeric)))
+- `jobs_deposit_kept_valid` — CHECK (((NOT deposit_kept) OR ((status = 'cancelled'::job_status) AND (deposit_amount IS NOT NULL) AND (deposit_amount > (0)::numeric))))
 - `jobs_final_price_non_negative` — CHECK (((final_price IS NULL) OR (final_price >= (0)::numeric)))
+- `jobs_parent_not_self` — CHECK (((parent_job_id IS NULL) OR (parent_job_id <> id)))
+- `jobs_parent_requires_session` — CHECK (((parent_job_id IS NULL) OR ((session_number IS NOT NULL) AND (session_number >= 2))))
 - `jobs_quoted_price_non_negative` — CHECK (((quoted_price IS NULL) OR (quoted_price >= (0)::numeric)))
 - `jobs_service_type_check` — CHECK ((service_type = ANY (ARRAY['tattoo'::text, 'piercing'::text])))
+- `jobs_session_number_positive` — CHECK (((session_number IS NULL) OR (session_number >= 1)))
+- `jobs_session_total_valid` — CHECK (((session_total IS NULL) OR ((session_number IS NOT NULL) AND (parent_job_id IS NULL) AND (session_total >= session_number))))
 - `jobs_size_non_negative` — CHECK (((size_cm IS NULL) OR (size_cm >= (0)::numeric)))
+- `jobs_parent_job_id_fkey` — FOREIGN KEY (parent_job_id) REFERENCES jobs(id) ON DELETE RESTRICT
 - `jobs_person_id_fkey` — FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE RESTRICT
 - `jobs_pkey` — PRIMARY KEY (id)
 
@@ -610,6 +622,7 @@ Cada orçamento/trabalho/cancelamento do Flag Haus. status discrimina o estado a
 
 - `jobs_executed_at_idx` — CREATE INDEX jobs_executed_at_idx ON public.jobs USING btree (executed_at DESC) WHERE ((deleted_at IS NULL) AND (executed_at IS NOT NULL))
 - `jobs_person_id_idx` — CREATE INDEX jobs_person_id_idx ON public.jobs USING btree (person_id) WHERE (deleted_at IS NULL)
+- `jobs_session_unique` — CREATE UNIQUE INDEX jobs_session_unique ON public.jobs USING btree (parent_job_id, session_number) WHERE ((parent_job_id IS NOT NULL) AND (deleted_at IS NULL))
 - `jobs_status_idx` — CREATE INDEX jobs_status_idx ON public.jobs USING btree (status) WHERE (deleted_at IS NULL)
 - `jobs_submission_id_unique` — CREATE UNIQUE INDEX jobs_submission_id_unique ON public.jobs USING btree (((extra_data ->> 'submission_id'::text))) WHERE ((extra_data ? 'submission_id'::text) AND (deleted_at IS NULL))
 
@@ -1817,3 +1830,6 @@ _Referência — a fonte da verdade do DDL é `schema.sql`._
 | 20260819034439 | add_tags_foundation |
 | 20260819034656 | add_calendar_mirror |
 | 20260823232828 | add_service_type_to_calendar_events |
+| 20261211162636 | add_job_sessions |
+| 20261211163804 | add_job_deposit |
+| 20261211163817 | fix_job_deposit_kept_null_amount |

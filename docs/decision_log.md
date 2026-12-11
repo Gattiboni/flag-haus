@@ -1834,4 +1834,102 @@ ninguém revisa de verdade); aprovar DDL bruto (teatro de revisão).
 
 ---
 
+## Decision #039 — 2026-12-11
+
+### Data da sessão é `scheduled_at`; `executed_at` é carimbo; remarcação fica em `extra_data.reschedules`
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** `scheduled_at` só era gravado na criação do job; remarcar pela
+tela era impossível. `executed_at` é carimbado com a hora do clique e nunca
+sobrescrito: em 54 dos 72 jobs executados o dia dele difere do dia da sessão, e
+outubro aparece com 37 jobs por `executed_at` contra 15 por data da sessão. A
+leitura mensal de receita agrupava pelo carimbo.
+
+**Decisão.** (1) **`scheduled_at` é a data da sessão** e passa a ser editável
+em qualquer status, no mesmo Salvar de status e preço. (2) **`executed_at`
+segue carimbo de transição**, não é derivado nem corrigido. (3) **Mês de
+competência = `coalesce(scheduled_at, executed_at)` em America/Sao_Paulo**; o
+fallback cobre os backfills sem data. (4) **Histórico em
+`jobs.extra_data.reschedules`**, array de `{from, to, at, by, source}` escrito
+no mesmo UPDATE do job, porque o insert em `events` não é atômico com o update.
+A original é `reschedules[0].from`; nulo → data não gera entrada. (5) Dado que
+a action não entende (`reschedules` não-array) trava a gravação. (6) `source`
+nasce `'manual'` e reserva `'calendar'` para o vínculo job ↔ evento. Zero DDL:
+mesmo princípio do "staging JSONB" do comentário de `people.extra_data`.
+
+**Alternativas descartadas.** Coluna `original_scheduled_at` (cobre uma
+remarcação só e é peso morto em 80+ jobs); corrigir `executed_at` para a data
+real (reescreve fato histórico e quebra a regra de carimbo do `updateJob`);
+histórico só em `events` (não atômico, e a tela dependeria de varrer a
+timeline); edição inline da data no Funil (patch maior sem pedido; reavaliar se
+o Julio remarcar muito por lá).
+
+---
+
+## Decision #040 — 2026-12-11
+
+### Sessão X de Y: a sessão 1 é a cabeça do projeto; não existe job-mãe
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** Projeto em mais de uma sessão virava jobs soltos, ligados só pelo
+texto da descrição. A primeira proposta era um job-mãe carregando o preço total.
+O banco e a reunião de 08/12 mostraram que o Julio cobra por sessão, que o total
+de sessões nem sempre existe (fechamento de braço) e que sessão seguinte pode
+já estar paga.
+
+**Decisão.** (1) **Toda linha de `jobs` continua sendo uma sessão real**: Funil,
+views e receita contam com isso. (2) **A sessão 1 é a cabeça**; as seguintes
+apontam para ela por `parent_job_id`, um nível só. (3) **O total (Y) mora só na
+cabeça e é opcional**: mudar "de 3" para "de 4" escreve em um lugar. (4)
+**Preço é por sessão**; total do projeto é soma; `final_price` 0 é válido e
+aparece como R$ 0,00. (5) **Colunas, não `extra_data`**: `parent_job_id`
+precisa de FK. (6) O banco garante o que cabe numa linha (4 checks + índice
+único parcial); o que cruza linhas (pai da mesma pessoa, pai sem pai, Y ≥ maior
+filha) é da action. (7) **Escrita em duas linhas sem transação, cabeça
+primeiro**: se a filha falhar sobra uma "sessão 1" sem filhas, estado válido.
+(8) Sessão ≥ 2 sem pai é permitida (a anterior nunca foi lançada no CRM). (9)
+Id do job é sempre do banco (uuid v7); o evento `linked_session` da cabeça é
+gravado depois do insert da filha.
+
+**Alternativas descartadas.** Job-mãe com preço total (linha fantasma no Funil
+e receita dobrada se alguém preencher o total); Y em toda sessão (N updates
+para mudar o total); tudo em `extra_data` (sem integridade referencial); RPC
+transacional para as duas escritas (desproporcional para um operador;
+reavaliar se aparecer cabeça promovida sem filha em produção).
+
+---
+
+## Decision #041 — 2026-12-11
+
+### Sinal perdido é estado de exibição, não status
+
+**Data:** 2026-12-11 · **Owner:** Gattiboni
+
+**Contexto.** Cliente paga sinal e some ou cancela em cima da hora, 1 a 2 vezes
+por mês. O dinheiro entra, mas o job era um `cancelled` igual aos outros. O
+Julio pediu "um botãozinho" ao lado de orçamento, executada e cancelada. Regra
+da frente de dezembro: zero status novo em `jobs.status`.
+
+**Decisão.** (1) **`jobs.deposit_amount`** (sinal pago, lançável em qualquer
+job, inclusive na criação) e **`jobs.deposit_kept`** (sinal retido). (2)
+**"Sinal perdido" = `status='cancelled'` + `deposit_kept=true`**; na tela é uma
+sexta opção do seletor de Status, no servidor e no banco não existe como valor.
+A chave de UI vive só em `lib/domain/job-outcome.ts`. (3) O check do banco
+exige `cancelled` e valor não nulo maior que zero; a action zera a marca no
+mesmo UPDATE quando o job sai de `cancelled`. (4) **Receita de sinais = soma de
+`deposit_amount` onde `deposit_kept`**, em linha separada do ticket. **Nunca
+somar `deposit_amount` com `final_price`**: em job executado o final já é o
+total pago. (5) Views seguem tratando sinal perdido como cancelado. (6)
+`deposit_amount` não é reaproveitado para vale-presente.
+
+**Alternativas descartadas.** Valor novo no enum (`ALTER TYPE` que toca Funil,
+views e todo filtro por `cancelled`); `final_price` do cancelado guardando o
+sinal (mistura sinal com ticket, exatamente o que se quer separar); flag em
+`extra_data` (precisa de check cruzado com `status`, e vira consulta frequente
+de receita).
+
+---
+
 _(Novas entradas devem seguir este mesmo formato.)_

@@ -4,9 +4,13 @@ import { z } from 'zod'
 import { requireOperator } from '@/lib/auth/gate'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { ArrowLeft, AlertTriangle } from 'lucide-react'
-import { formatPhoneBR, formatRelativeTime } from '@/lib/format'
-import { Alert, Card, CardHeader } from '@/components/ui'
-import { formatDateTimeBR } from '@/app/admin/_ui/format'
+import { formatBRL, formatPhoneBR, formatRelativeTime } from '@/lib/format'
+import { Alert, Badge, Card, CardHeader } from '@/components/ui'
+import {
+  formatDateTimeBR,
+  formatDateTimeShortBR,
+  spDateTimeLocal,
+} from '@/app/admin/_ui/format'
 import {
   EventList,
   resolveActorEmails,
@@ -14,6 +18,16 @@ import {
 } from '@/app/admin/_ui/events'
 import { JobDetail, type JobEditable } from './JobDetail'
 import type { JobStatus } from '@/lib/domain/job-status'
+import { jobStatusTag } from '@/lib/domain/job-outcome'
+import {
+  NO_PARENT,
+  SESSION_FORM_OFF,
+  canBeSessionHead,
+  sessionHeadOptionLabel,
+  sessionLabel,
+  type SessionFormState,
+  type SessionHeadOption,
+} from '@/lib/domain/job-session'
 
 /**
  * Detalhe do job (#4c §3). Server Component atrás do gate. A razão de existir da
@@ -46,6 +60,29 @@ type ConsentRow = {
 
 type MotivationRow = { content: string; recorded_at: string }
 
+/** Outro job da mesma pessoa: candidato a "Continuação de". */
+type SiblingRow = {
+  id: string
+  description: string | null
+  scheduled_at: string | null
+  session_number: number | null
+  session_total: number | null
+  parent_job_id: string | null
+}
+
+/** Uma sessão do projeto (cabeça ou filha), para o bloco Projeto. */
+type ProjectRow = {
+  id: string
+  status: JobStatus
+  session_number: number | null
+  session_total: number | null
+  parent_job_id: string | null
+  scheduled_at: string | null
+  final_price: number | string | null
+  deposit_amount: number | string | null
+  deposit_kept: boolean | null
+}
+
 type JobRow = {
   id: string
   person_id: string
@@ -56,12 +93,18 @@ type JobRow = {
   confirmed_at: string | null
   executed_at: string | null
   cancelled_at: string | null
+  scheduled_at: string | null
   description: string | null
   body_region: string | null
   style: string | null
   size_cm: number | string | null
+  deposit_amount: number | string | null
+  deposit_kept: boolean | null
   extra_data: Record<string, unknown> | null
   created_at: string
+  session_number: number | null
+  session_total: number | null
+  parent_job_id: string | null
   people: PersonJoin | PersonJoin[] | null
   clinical_records: ClinicalRow[] | null
   consents: ConsentRow[] | null
@@ -117,8 +160,10 @@ export default async function JobDetailPage({
     .from('jobs')
     .select(
       `id, person_id, status, quoted_price, final_price,
-       quoted_at, confirmed_at, executed_at, cancelled_at,
-       description, body_region, style, size_cm, extra_data, created_at,
+       quoted_at, confirmed_at, executed_at, cancelled_at, scheduled_at,
+       description, body_region, style, size_cm, deposit_amount, deposit_kept,
+       extra_data, created_at,
+       session_number, session_total, parent_job_id,
        people ( id, name, phone ),
        clinical_records ( has_allergies, allergies_detail, takes_medication, medications_detail, has_diabetes, has_skin_condition, skin_condition_detail, pregnancy_status, health_notes, recent_substances, filled_at ),
        consents ( consent_type, granted, policy_version, granted_at ),
@@ -143,12 +188,32 @@ export default async function JobDetailPage({
   if (!data) notFound()
   const job = data as unknown as JobRow
 
-  const { data: eventsData } = await admin
-    .from('events')
-    .select('id, event_type, actor_id, occurred_at')
-    .eq('job_id', id)
-    .order('occurred_at', { ascending: false })
-    .limit(20)
+  // Projeto: a cabeça é o pai, ou o próprio job se ele é sessão sem pai.
+  const headId = job.parent_job_id ?? (job.session_number != null ? job.id : null)
+
+  const [{ data: eventsData }, { data: siblingsData }, { data: projectData }] =
+    await Promise.all([
+      admin
+        .from('events')
+        .select('id, event_type, actor_id, occurred_at')
+        .eq('job_id', id)
+        .order('occurred_at', { ascending: false })
+        .limit(20),
+      admin
+        .from('jobs')
+        .select('id, description, scheduled_at, session_number, session_total, parent_job_id')
+        .eq('person_id', job.person_id)
+        .neq('id', job.id)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false }),
+      headId
+        ? admin
+            .from('jobs')
+            .select('id, status, session_number, session_total, parent_job_id, scheduled_at, final_price, deposit_amount, deposit_kept')
+            .or(`id.eq.${headId},parent_job_id.eq.${headId}`)
+            .is('deleted_at', null)
+        : Promise.resolve({ data: [] as ProjectRow[] }),
+    ])
 
   const events = (eventsData ?? []) as AdminEvent[]
   const actorEmails = await resolveActorEmails(admin, events)
@@ -170,14 +235,49 @@ export default async function JobDetailPage({
     (b.granted_at ?? '').localeCompare(a.granted_at ?? '')
   )
 
+  // Sessões do projeto em ordem de número. O Y é sempre o da cabeça.
+  const project = ((projectData ?? []) as ProjectRow[]).sort(
+    (a, b) => (a.session_number ?? 0) - (b.session_number ?? 0)
+  )
+  const headTotal = headId
+    ? (project.find((p) => p.id === headId)?.session_total ?? null)
+    : null
+  const currentSessionLabel = sessionLabel(job.session_number, headTotal)
+
+  const sessionHeads: SessionHeadOption[] = ((siblingsData ?? []) as SiblingRow[])
+    .filter(canBeSessionHead)
+    .map((j) => ({
+      id: j.id,
+      label: sessionHeadOptionLabel(
+        j.description,
+        j.scheduled_at ? formatDateTimeShortBR(j.scheduled_at) : null
+      ),
+      sessionTotal: j.session_total,
+    }))
+
+  const session: SessionFormState =
+    job.session_number == null
+      ? SESSION_FORM_OFF
+      : {
+          enabled: true,
+          number: String(job.session_number),
+          total: headTotal == null ? '' : String(headTotal),
+          // X ≥ 2 sem pai é a cabeça órfã: no Select, "não está no CRM".
+          parentId: job.parent_job_id ?? (job.session_number >= 2 ? NO_PARENT : ''),
+        }
+
   const initial: JobEditable = {
     status: job.status,
+    depositKept: job.deposit_kept === true,
     quotedPrice: toNum(job.quoted_price),
     finalPrice: toNum(job.final_price),
+    depositAmount: toNum(job.deposit_amount),
     bodyRegion: job.body_region,
     description: job.description,
     style: job.style,
     sizeCm: toNum(job.size_cm),
+    scheduledAt: spDateTimeLocal(job.scheduled_at),
+    session,
   }
 
   const timestamps: Array<{ label: string; at: string | null }> = [
@@ -186,6 +286,22 @@ export default async function JobDetailPage({
     { label: 'Executado em', at: job.executed_at },
     { label: 'Cancelado em', at: job.cancelled_at },
   ].filter((t) => t.at)
+
+  // Histórico de remarcação (`updateJob`). Leitura defensiva: o jsonb aceita
+  // qualquer coisa, e um formato inesperado não pode derrubar a página.
+  const reschedules = job.extra_data?.reschedules
+  const rescheduleRows: Array<{ label: string; value: string }> =
+    Array.isArray(reschedules) && reschedules.length > 0
+      ? [
+          {
+            label: 'Data original da sessão',
+            value: formatDateTimeBR(
+              (reschedules[0] as { from?: string | null } | null)?.from ?? null
+            ),
+          },
+          { label: 'Remarcações', value: String(reschedules.length) },
+        ]
+      : []
 
   return (
     <div>
@@ -206,11 +322,12 @@ export default async function JobDetailPage({
               <span>{displayName}</span>
             )}
             <div className="fh-micro fh-tnum">{formatPhoneBR(person?.phone)}</div>
+            {currentSessionLabel && <div className="fh-tnum mt-fh-1">{currentSessionLabel}</div>}
           </div>
 
-          <JobDetail jobId={job.id} initial={initial} />
+          <JobDetail jobId={job.id} initial={initial} sessionHeads={sessionHeads} />
 
-          {timestamps.length > 0 && (
+          {(timestamps.length > 0 || rescheduleRows.length > 0) && (
             <dl className="mt-fh-5 flex flex-col gap-fh-1">
               {timestamps.map((t) => (
                 <div key={t.label} className="flex justify-between gap-fh-3">
@@ -218,7 +335,17 @@ export default async function JobDetailPage({
                   <dd className="fh-tnum text-right">{formatDateTimeBR(t.at)}</dd>
                 </div>
               ))}
+              {rescheduleRows.map((r) => (
+                <div key={r.label} className="flex justify-between gap-fh-3">
+                  <dt className="fh-micro">{r.label}</dt>
+                  <dd className="fh-tnum text-right">{r.value}</dd>
+                </div>
+              ))}
             </dl>
+          )}
+
+          {project.length > 0 && (
+            <ProjectBlock sessions={project} currentId={job.id} headTotal={headTotal} />
           )}
 
           <ExtraData data={job.extra_data} />
@@ -386,6 +513,73 @@ function NormalField({ label, value }: { label: string; value: string }) {
     <div className="flex items-baseline justify-between gap-fh-3 border-b border-fh-subtle pb-fh-2">
       <span className="fh-micro">{label}</span>
       <span className="text-right">{value}</span>
+    </div>
+  )
+}
+
+// ── Projeto ───────────────────────────────────────────────
+
+/**
+ * Todas as sessões do projeto, uma por linha. Server-rendered: depois de um
+ * Salvar que mexe na sessão, o `revalidatePath` da action redesenha o bloco.
+ * O total soma só o que foi executado — orçado de sessão futura não é receita.
+ */
+function ProjectBlock({
+  sessions,
+  currentId,
+  headTotal,
+}: {
+  sessions: ProjectRow[]
+  currentId: string
+  headTotal: number | null
+}) {
+  const executedSum = sessions
+    .filter((s) => s.status === 'executed')
+    .reduce((acc, s) => acc + (toNum(s.final_price) ?? 0), 0)
+
+  return (
+    <div className="mt-fh-5">
+      <SubTitle>Projeto</SubTitle>
+      <ul className="flex flex-col">
+        {sessions.map((s) => {
+          const current = s.id === currentId
+          const tag = jobStatusTag(s.status, s.deposit_kept)
+          return (
+            <li
+              key={s.id}
+              className={`border-b border-fh-subtle py-fh-2 ${current ? 'font-semibold' : ''}`}
+              aria-current={current ? 'page' : undefined}
+            >
+              <Link href={`/admin/jobs/${s.id}`} className="block no-underline">
+                <div className="flex items-baseline justify-between gap-fh-3">
+                  <span className="fh-tnum">
+                    {sessionLabel(s.session_number, headTotal) ?? '—'}
+                    {current && <span className="fh-micro"> · este</span>}
+                  </span>
+                  {/* `formatBRL(0)` é "R$ 0,00": sessão já paga aparece como
+                      zero, não como vazio. */}
+                  <span className="fh-tnum whitespace-nowrap">{formatBRL(s.final_price)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-fh-3 mt-fh-1">
+                  <span className="fh-micro fh-tnum">
+                    {s.scheduled_at ? formatDateTimeShortBR(s.scheduled_at) : 'Sem data'}
+                  </span>
+                  <span className="flex items-center gap-fh-2">
+                    <Badge variant={tag.variant}>{tag.label}</Badge>
+                    {tag.depositLost && (
+                      <span className="fh-micro fh-tnum">{formatBRL(s.deposit_amount)}</span>
+                    )}
+                  </span>
+                </div>
+              </Link>
+            </li>
+          )
+        })}
+      </ul>
+      <div className="flex justify-between gap-fh-3 pt-fh-2">
+        <span className="fh-micro">Total executado</span>
+        <span className="fh-tnum">{formatBRL(executedSum)}</span>
+      </div>
     </div>
   )
 }

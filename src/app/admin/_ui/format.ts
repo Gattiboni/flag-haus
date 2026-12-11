@@ -129,3 +129,17 @@ export function spTime(input: string | Date): string {
   if (Number.isNaN(d.getTime())) return ''
   return HOUR_MIN.format(d)
 }
+
+/**
+ * timestamptz → "YYYY-MM-DDTHH:mm" no relógio de São Paulo: o valor que um
+ * `<input type="datetime-local">` espera. É o caminho de volta do
+ * `saoPauloToISO` das actions — sem ele, o input mostraria a hora UTC e um
+ * Salvar sem mexer em nada empurraria a sessão três horas. null/inválido → ''.
+ */
+export function spDateTimeLocal(input: string | Date | null | undefined): string {
+  if (!input) return ''
+  const day = spDayKey(input)
+  const time = spTime(input)
+  if (!day || !time) return ''
+  return `${day}T${time}`
+}

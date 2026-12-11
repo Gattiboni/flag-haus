@@ -4,6 +4,13 @@ import { useEffect, useRef, useState, useTransition } from 'react'
 import { Plus } from 'lucide-react'
 import { createJob, type CreateJobInput } from '@/app/actions/admin-jobs'
 import { Button, Checkbox, Input, RadioGroup, Select, Textarea } from '@/components/ui'
+import {
+  NO_PARENT,
+  SESSION_FORM_OFF,
+  sessionFromForm,
+  type SessionFormState,
+  type SessionHeadOption,
+} from '@/lib/domain/job-session'
 
 /**
  * Criação manual de job (#4d) — o cliente que chegou pelo WhatsApp, pela
@@ -50,6 +57,7 @@ const EMPTY = {
   style: '',
   sizeCm: '',
   quotedPrice: '',
+  depositAmount: '',
   scheduledAt: '',
   sessionAgreed: false,
   // Defaults do estúdio: o job comum é tatuagem do Julio. Diferente disso, o
@@ -57,13 +65,17 @@ const EMPTY = {
   serviceType: 'tattoo' as 'tattoo' | 'piercing',
   artistChoice: 'julio' as ArtistChoice,
   artistOther: '',
+  session: SESSION_FORM_OFF,
 }
 
 export function NewJob({
   personId,
+  sessionHeads,
   defaultOpen = false,
 }: {
   personId: string
+  /** Jobs da pessoa que podem ser sessão 1 de um projeto (vem da ficha). */
+  sessionHeads: SessionHeadOption[]
   defaultOpen?: boolean
 }) {
   const [open, setOpen] = useState(defaultOpen)
@@ -102,6 +114,9 @@ export function NewJob({
     const price = parseNum(form.quotedPrice, false)
     if (!price.ok) return setError('Preço orçado inválido.')
 
+    const deposit = parseNum(form.depositAmount, false)
+    if (!deposit.ok) return setError('Valor do sinal inválido.')
+
     // "Outro" sem nome não vira job: o server aplica a mesma regra (artist
     // não-vazio), mas o erro é melhor aqui, ao lado do campo.
     const artist =
@@ -110,6 +125,13 @@ export function NewJob({
         : form.artistChoice
     if (!artist) return setError('Informe quem vai executar o job.')
 
+    let session: CreateJobInput['session']
+    if (form.session.enabled) {
+      const s = sessionFromForm(form.session)
+      if (!s.ok) return setError(s.error)
+      session = s.value
+    }
+
     const payload: CreateJobInput = {
       personId,
       description: form.description,
@@ -117,11 +139,13 @@ export function NewJob({
       style: form.style,
       sizeCm: size.value,
       quotedPrice: price.value,
+      depositAmount: deposit.value,
       scheduledAt: form.scheduledAt.trim() === '' ? null : form.scheduledAt,
       // Sem data não há sessão combinada — o server aplica a mesma regra.
       sessionAgreed: form.scheduledAt.trim() !== '' && form.sessionAgreed,
       serviceType: form.serviceType,
       artist,
+      ...(session ? { session } : {}),
     }
 
     startSaving(async () => {
@@ -212,6 +236,13 @@ export function NewJob({
         />
       )}
 
+      <SessionFields
+        value={form.session}
+        heads={sessionHeads}
+        disabled={saving}
+        onChange={(v) => set('session', v)}
+      />
+
       <div className="grid grid-cols-2 gap-fh-4">
         <Input
           label="Região do corpo"
@@ -234,16 +265,19 @@ export function NewJob({
         />
       </div>
 
+      <Input
+        label="Estilo"
+        type="text"
+        placeholder="—"
+        maxLength={100}
+        value={form.style}
+        disabled={saving}
+        onChange={(e) => set('style', e.target.value)}
+      />
+
+      {/* Orçado e sinal lado a lado: são os dois valores que o Julio combina
+          na conversa. O Estilo subiu para linha própria para abrir o par. */}
       <div className="grid grid-cols-2 gap-fh-4">
-        <Input
-          label="Estilo"
-          type="text"
-          placeholder="—"
-          maxLength={100}
-          value={form.style}
-          disabled={saving}
-          onChange={(e) => set('style', e.target.value)}
-        />
         <Input
           label="Preço orçado"
           prefix="R$"
@@ -253,6 +287,17 @@ export function NewJob({
           value={form.quotedPrice}
           disabled={saving}
           onChange={(e) => set('quotedPrice', e.target.value)}
+        />
+        <Input
+          label="Sinal"
+          prefix="R$"
+          type="text"
+          inputMode="decimal"
+          placeholder="—"
+          helperText="Se o cliente já pagou sinal."
+          value={form.depositAmount}
+          disabled={saving}
+          onChange={(e) => set('depositAmount', e.target.value)}
         />
       </div>
 
@@ -294,5 +339,99 @@ export function NewJob({
         </Button>
       </div>
     </div>
+  )
+}
+
+/**
+ * "Mais de uma sessão" (CRM dez/2026, item 2). Controlado: o mesmo bloco serve
+ * o Novo job e o detalhe do job, cada um com seu estado e seu Salvar. Não sabe
+ * gravar nada — `sessionFromForm` lê o estado, a action decide.
+ *
+ * X e Y lado a lado no grid de 2 colunas (cabem em 390px); "Continuação de"
+ * em linha própria, porque o rótulo do candidato é descrição + data.
+ */
+export function SessionFields({
+  value,
+  heads,
+  disabled,
+  onChange,
+}: {
+  value: SessionFormState
+  heads: SessionHeadOption[]
+  disabled?: boolean
+  onChange: (next: SessionFormState) => void
+}) {
+  const n = Number(value.number.trim())
+  const isContinuation = Number.isInteger(n) && n >= 2
+
+  function withParent(next: SessionFormState, parentId: string): SessionFormState {
+    // Escolher o pai traz o Y da cabeça — continua editável, e a action
+    // grava o que ficar aqui na cabeça.
+    const head = heads.find((h) => h.id === parentId)
+    return {
+      ...next,
+      parentId,
+      total: head ? (head.sessionTotal == null ? '' : String(head.sessionTotal)) : next.total,
+    }
+  }
+
+  function setNumber(raw: string) {
+    const next = { ...value, number: raw }
+    const k = Number(raw.trim())
+    // Um candidato só: pré-seleciona — é quase sempre a resposta.
+    if (Number.isInteger(k) && k >= 2 && value.parentId === '' && heads.length === 1) {
+      return onChange(withParent(next, heads[0].id))
+    }
+    onChange(next)
+  }
+
+  return (
+    <>
+      <Checkbox
+        label="Mais de uma sessão"
+        checked={value.enabled}
+        disabled={disabled}
+        onChange={(e) => onChange({ ...value, enabled: e.target.checked })}
+      />
+
+      {value.enabled && (
+        <>
+          <div className="grid grid-cols-2 gap-fh-4">
+            <Input
+              label="Sessão"
+              type="text"
+              inputMode="numeric"
+              value={value.number}
+              disabled={disabled}
+              onChange={(e) => setNumber(e.target.value)}
+            />
+            <Input
+              label="de"
+              type="text"
+              inputMode="numeric"
+              placeholder="—"
+              helperText="Deixa vazio se o total ainda está em aberto."
+              value={value.total}
+              disabled={disabled}
+              onChange={(e) => onChange({ ...value, total: e.target.value })}
+            />
+          </div>
+
+          {isContinuation && (
+            <Select
+              label="Continuação de"
+              placeholder="Escolhe a sessão 1"
+              value={value.parentId}
+              disabled={disabled}
+              options={[
+                ...heads.map((h) => ({ value: h.id, label: h.label })),
+                { value: NO_PARENT, label: 'Sessão anterior não está no CRM' },
+              ]}
+              onChange={(e) => onChange(withParent(value, e.target.value))}
+            />
+          )}
+        </>
+      )}
+    </>
   )
 }

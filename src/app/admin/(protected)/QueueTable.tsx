@@ -3,8 +3,14 @@
 import Link from 'next/link'
 import { useState, useTransition } from 'react'
 import { CalendarCheck } from 'lucide-react'
-import { updateJob } from '@/app/actions/admin-jobs'
-import { JOB_STATUSES, type JobStatus } from '@/lib/domain/job-status'
+import { updateJob, type UpdateJobInput } from '@/app/actions/admin-jobs'
+import type { JobStatus } from '@/lib/domain/job-status'
+import {
+  DEPOSIT_LOST,
+  JOB_OUTCOME_OPTIONS,
+  outcomeToJob,
+  type JobOutcome,
+} from '@/lib/domain/job-outcome'
 import { Button, Input, Select } from '@/components/ui'
 
 export type QueueJob = {
@@ -13,26 +19,16 @@ export type QueueJob = {
   phone: string // formatado BR (— se ausente)
   bodyRegion: string
   description: string // já truncado
+  /** "2/3" (sessão X de Y). '' para sessão única. */
+  sessionLabel: string
   quotedPriceLabel: string // BRL ou —
   ageLabel: string // tempo relativo
   /** Data/hora da sessão já formatada. '' quando não há data marcada. */
   scheduledLabel: string
   status: JobStatus
   finalPrice: number | null // cru, pro input
+  depositAmount: number | null // cru, pro input de "Sinal perdido"
 }
-
-const STATUS_LABELS: Record<JobStatus, string> = {
-  quoted: 'A orçar',
-  confirmed: 'Confirmado',
-  executed: 'Executado',
-  cancelled: 'Cancelado',
-  no_response: 'Sem resposta',
-}
-
-const STATUS_OPTIONS = JOB_STATUSES.map((s) => ({
-  value: s,
-  label: STATUS_LABELS[s],
-}))
 
 // Grid compartilhado entre cabeçalho e linhas pra manter as colunas alinhadas.
 // Em telas estreitas colapsa pra uma coluna (cards empilhados).
@@ -71,22 +67,29 @@ export function QueueTable({ jobs }: { jobs: QueueJob[] }) {
 
 function QueueRow({ job }: { job: QueueJob }) {
   const initialFinal = job.finalPrice === null ? '' : String(job.finalPrice)
+  const initialDeposit = job.depositAmount === null ? '' : String(job.depositAmount)
 
-  const [status, setStatus] = useState<JobStatus>(job.status)
+  // A fila só tem quoted/confirmed/no_response: a escolha inicial é sempre o
+  // próprio status (sinal perdido é cancelado, e cancelado não está aqui).
+  const [status, setStatus] = useState<JobOutcome>(job.status)
   const [finalPrice, setFinalPrice] = useState(initialFinal)
+  const [deposit, setDeposit] = useState(initialDeposit)
+  const depositMode = status === DEPOSIT_LOST
   // Baseline = valores salvos. Após um save bem-sucedido, viram os novos
   // valores atuais, então o botão Salvar some sem depender do re-render do
   // servidor.
-  const [baseStatus, setBaseStatus] = useState<JobStatus>(job.status)
+  const [baseStatus, setBaseStatus] = useState<JobOutcome>(job.status)
   const [baseFinal, setBaseFinal] = useState(initialFinal)
   const [error, setError] = useState<string | null>(null)
   const [saving, startSaving] = useTransition()
 
+  // Em "Sinal perdido" o campo da linha é o sinal; o preço final digitado
+  // antes fica de lado (não conta como mudança nem vai no payload).
   const dirty =
-    status !== baseStatus || finalPrice.trim() !== baseFinal.trim()
+    status !== baseStatus || (!depositMode && finalPrice.trim() !== baseFinal.trim())
 
-  function parseFinal(): { ok: true; value: number | null } | { ok: false } {
-    const raw = finalPrice.trim()
+  function parseMoney(raw0: string): { ok: true; value: number | null } | { ok: false } {
+    const raw = raw0.trim()
     if (raw === '') return { ok: true, value: null }
     const n = Number(raw.replace(',', '.'))
     if (Number.isNaN(n) || n < 0) return { ok: false }
@@ -97,19 +100,29 @@ function QueueRow({ job }: { job: QueueJob }) {
     if (!dirty || saving) return
     setError(null)
 
-    const parsed = parseFinal()
-    if (!parsed.ok) {
-      setError('Preço inválido.')
-      return
-    }
+    const payload: UpdateJobInput = { jobId: job.id }
 
-    const payload: {
-      jobId: string
-      status?: JobStatus
-      finalPrice?: number | null
-    } = { jobId: job.id }
-    if (status !== baseStatus) payload.status = status
-    if (finalPrice.trim() !== baseFinal.trim()) payload.finalPrice = parsed.value
+    if (depositMode) {
+      // Um toque: cancelado + marca + valor, numa chamada só. Sem valor, nem
+      // chama a action — o erro é o mesmo que ela daria.
+      const d = parseMoney(deposit)
+      if (!d.ok || d.value === null || d.value <= 0) {
+        setError('Informa o valor do sinal.')
+        return
+      }
+      const next = outcomeToJob(DEPOSIT_LOST)
+      payload.status = next.status
+      payload.depositKept = next.depositKept
+      payload.depositAmount = d.value
+    } else {
+      const parsed = parseMoney(finalPrice)
+      if (!parsed.ok) {
+        setError('Preço inválido.')
+        return
+      }
+      if (status !== baseStatus) payload.status = outcomeToJob(status).status
+      if (finalPrice.trim() !== baseFinal.trim()) payload.finalPrice = parsed.value
+    }
 
     startSaving(async () => {
       const res = await updateJob(payload)
@@ -158,7 +171,17 @@ function QueueRow({ job }: { job: QueueJob }) {
 
       <Cell label="Região">{job.bodyRegion || '—'}</Cell>
 
-      <Cell label="Descrição">{job.description}</Cell>
+      <Cell label="Descrição">
+        {/* Sessão colada na descrição, sem coluna própria: a maioria dos jobs
+            é sessão única e uma coluna quase sempre vazia custaria largura. */}
+        {job.sessionLabel && (
+          <span className="fh-tnum whitespace-nowrap">
+            <span className="sr-only">Sessão </span>
+            {job.sessionLabel} ·{' '}
+          </span>
+        )}
+        {job.description}
+      </Cell>
 
       <Cell label="Orçado">
         <span className="fh-tnum">{job.quotedPriceLabel}</span>
@@ -173,21 +196,28 @@ function QueueRow({ job }: { job: QueueJob }) {
           aria-label="Status do job"
           value={status}
           disabled={saving}
-          onChange={(e) => setStatus(e.target.value as JobStatus)}
-          options={STATUS_OPTIONS}
+          onChange={(e) => setStatus(e.target.value as JobOutcome)}
+          options={JOB_OUTCOME_OPTIONS}
         />
       </Cell>
 
-      <Cell label="Preço final">
+      {/* Mesmo Input nos dois modos, só troca o valor e o rótulo: a linha não
+          muda de altura quando o Julio escolhe "Sinal perdido". No desktop o
+          cabeçalho da coluna segue "Preço final", então o prefixo vira "Sinal"
+          para o valor nunca ser lido como preço. */}
+      <Cell label={depositMode ? 'Sinal' : 'Preço final'}>
         <Input
-          aria-label="Preço final"
+          aria-label={depositMode ? 'Sinal' : 'Preço final'}
           type="text"
           inputMode="decimal"
-          prefix="R$"
-          value={finalPrice}
+          prefix={depositMode ? 'Sinal' : 'R$'}
+          value={depositMode ? deposit : finalPrice}
           disabled={saving}
           placeholder="—"
-          onChange={(e) => setFinalPrice(e.target.value)}
+          onChange={(e) => {
+            if (depositMode) setDeposit(e.target.value)
+            else setFinalPrice(e.target.value)
+          }}
         />
       </Cell>
 

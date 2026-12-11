@@ -4,6 +4,7 @@ import { formatBRL, formatPhoneBR, formatRelativeTime } from '@/lib/format'
 import { formatDateTimeShortBR } from '@/app/admin/_ui/format'
 import { QueueTable, type QueueJob } from './QueueTable'
 import type { JobStatus } from '@/lib/domain/job-status'
+import { sessionShortLabel } from '@/lib/domain/job-session'
 import { Alert, Badge, Card, CardHeader } from '@/components/ui'
 
 /**
@@ -37,10 +38,14 @@ type JobRow = {
   status: JobStatus
   quoted_price: number | string | null
   final_price: number | string | null
+  deposit_amount: number | string | null
   created_at: string
   scheduled_at: string | null
   description: string | null
   body_region: string | null
+  session_number: number | null
+  session_total: number | null
+  parent_job_id: string | null
   people: PersonJoin | PersonJoin[]
 }
 
@@ -49,8 +54,12 @@ function person(row: JobRow): { name: string | null; phone: string | null } {
   return { name: p?.name ?? null, phone: p?.phone ?? null }
 }
 
-function toQueueJob(row: JobRow): QueueJob {
+/** `headTotals`: id da cabeça → `session_total`, para o "de Y" das filhas. */
+function toQueueJob(row: JobRow, headTotals: Map<string, number | null>): QueueJob {
   const { name, phone } = person(row)
+  const total = row.parent_job_id
+    ? (headTotals.get(row.parent_job_id) ?? null)
+    : row.session_total
   const phoneFmt = formatPhoneBR(phone)
   return {
     id: row.id,
@@ -58,6 +67,7 @@ function toQueueJob(row: JobRow): QueueJob {
     phone: phoneFmt,
     bodyRegion: row.body_region ?? '',
     description: truncate(row.description),
+    sessionLabel: sessionShortLabel(row.session_number, total) ?? '',
     quotedPriceLabel: formatBRL(row.quoted_price),
     ageLabel: formatRelativeTime(row.created_at),
     // Vazio (não "—") quando não há data: a linha não reserva espaço pra uma
@@ -65,6 +75,7 @@ function toQueueJob(row: JobRow): QueueJob {
     scheduledLabel: row.scheduled_at ? formatDateTimeShortBR(row.scheduled_at) : '',
     status: row.status,
     finalPrice: toNum(row.final_price),
+    depositAmount: toNum(row.deposit_amount),
   }
 }
 
@@ -75,7 +86,7 @@ export default async function AdminQueuePage() {
   const { data, error } = await admin
     .from('jobs')
     .select(
-      'id, status, quoted_price, final_price, created_at, scheduled_at, description, body_region, people(name, phone)'
+      'id, status, quoted_price, final_price, deposit_amount, created_at, scheduled_at, description, body_region, session_number, session_total, parent_job_id, people(name, phone)'
     )
     .is('deleted_at', null)
     .in('status', ['quoted', 'confirmed', 'no_response'])
@@ -96,6 +107,22 @@ export default async function AdminQueuePage() {
 
   const rows = (data ?? []) as JobRow[]
 
+  // O Y de uma filha mora na cabeça, que pode estar fora da fila (executada,
+  // por exemplo). Segunda query só quando há filha — e nunca derruba a fila:
+  // sem ela, a filha mostra só o número.
+  const headIds = [...new Set(rows.map((r) => r.parent_job_id).filter((v): v is string => !!v))]
+  const headTotals = new Map<string, number | null>()
+  if (headIds.length > 0) {
+    const { data: heads, error: headsErr } = await admin
+      .from('jobs')
+      .select('id, session_total')
+      .in('id', headIds)
+    if (headsErr) console.error('[admin/queue] heads load failed:', headsErr.message)
+    for (const h of (heads ?? []) as Array<{ id: string; session_total: number | null }>) {
+      headTotals.set(h.id, h.session_total)
+    }
+  }
+
   // Agrupamento em memória. A ordem ASC da query se preserva dentro de cada
   // grupo (filter mantém a ordem original).
   const needsPrice: QueueJob[] = []
@@ -104,7 +131,7 @@ export default async function AdminQueuePage() {
   const noResponse: QueueJob[] = []
 
   for (const row of rows) {
-    const job = toQueueJob(row)
+    const job = toQueueJob(row, headTotals)
     if (row.status === 'quoted') {
       if (toNum(row.quoted_price) === null) needsPrice.push(job)
       else awaitingReply.push(job)

@@ -24,6 +24,13 @@ import { listTags } from '@/app/actions/tags'
 import { PersonDelete } from './PersonDelete'
 import { NewJob } from './NewJob'
 import type { JobStatus } from '@/lib/domain/job-status'
+import { jobStatusTag } from '@/lib/domain/job-outcome'
+import {
+  canBeSessionHead,
+  sessionHeadOptionLabel,
+  sessionShortLabel,
+  type SessionHeadOption,
+} from '@/lib/domain/job-session'
 
 /**
  * Detalhe da pessoa (#4c §5 + §5-bis). Leitura + edição com trava por campo.
@@ -32,14 +39,6 @@ import type { JobStatus } from '@/lib/domain/job-status'
  */
 
 const ACTIVE_STATUSES: JobStatus[] = ['quoted', 'confirmed', 'no_response']
-
-const STATUS_LABELS: Record<JobStatus, string> = {
-  quoted: 'A orçar',
-  confirmed: 'Confirmado',
-  executed: 'Executado',
-  cancelled: 'Cancelado',
-  no_response: 'Sem resposta',
-}
 
 // Espelho do check de `jobs.service_type`. Qualquer valor fora do par cai no
 // próprio texto do banco em vez de sumir da tela.
@@ -82,8 +81,13 @@ type JobRow = {
   description: string | null
   quoted_price: number | string | null
   final_price: number | string | null
+  deposit_amount: number | string | null
+  deposit_kept: boolean | null
   scheduled_at: string | null
   created_at: string
+  session_number: number | null
+  session_total: number | null
+  parent_job_id: string | null
 }
 
 type ConsentRow = {
@@ -153,7 +157,7 @@ export default async function PersonDetailPage({
       admin
         .from('jobs')
         .select(
-          'id, status, service_type, artist, body_region, description, quoted_price, final_price, scheduled_at, created_at'
+          'id, status, service_type, artist, body_region, description, quoted_price, final_price, scheduled_at, created_at, session_number, session_total, parent_job_id, deposit_amount, deposit_kept'
         )
         .eq('person_id', id)
         .is('deleted_at', null)
@@ -181,6 +185,27 @@ export default async function PersonDetailPage({
 
   const active = jobs.filter((j) => ACTIVE_STATUSES.includes(j.status))
   const history = jobs.filter((j) => !ACTIVE_STATUSES.includes(j.status))
+
+  // Sessões: o Y de uma filha mora na cabeça. A cabeça é sempre da mesma
+  // pessoa (a action garante), então já está nesta lista — a menos que tenha
+  // sido excluída, e aí a filha mostra só o número.
+  const totalById = new Map(jobs.map((j) => [j.id, j.session_total]))
+  const sessionLabels = new Map<string, string>()
+  for (const j of jobs) {
+    const total = j.parent_job_id ? (totalById.get(j.parent_job_id) ?? null) : j.session_total
+    const label = sessionShortLabel(j.session_number, total)
+    if (label) sessionLabels.set(j.id, label)
+  }
+
+  // Candidatos a "Continuação de" no Novo job.
+  const sessionHeads: SessionHeadOption[] = jobs.filter(canBeSessionHead).map((j) => ({
+    id: j.id,
+    label: sessionHeadOptionLabel(
+      j.description,
+      j.scheduled_at ? formatDateTimeShortBR(j.scheduled_at) : null
+    ),
+    sessionTotal: j.session_total,
+  }))
 
   // Consents: a linha mais recente por consent_type (lista já vem desc).
   const latestByType = new Map<string, ConsentRow>()
@@ -294,8 +319,12 @@ export default async function PersonDetailPage({
               title="Jobs ativos"
               action={<Badge variant="neutral">{active.length}</Badge>}
             />
-            <NewJob personId={person.id} defaultOpen={openNewJob} />
-            <JobList jobs={active} />
+            <NewJob
+              personId={person.id}
+              sessionHeads={sessionHeads}
+              defaultOpen={openNewJob}
+            />
+            <JobList jobs={active} sessionLabels={sessionLabels} />
           </Card>
 
           <Card>
@@ -303,7 +332,7 @@ export default async function PersonDetailPage({
               title="Histórico"
               action={<Badge variant="neutral">{history.length}</Badge>}
             />
-            <JobList jobs={history} muted />
+            <JobList jobs={history} sessionLabels={sessionLabels} muted />
           </Card>
 
           <Card>
@@ -352,7 +381,16 @@ export default async function PersonDetailPage({
   )
 }
 
-function JobList({ jobs, muted }: { jobs: JobRow[]; muted?: boolean }) {
+function JobList({
+  jobs,
+  sessionLabels,
+  muted,
+}: {
+  jobs: JobRow[]
+  /** id do job → "2/3". Ausente = sessão única. */
+  sessionLabels: Map<string, string>
+  muted?: boolean
+}) {
   if (jobs.length === 0) {
     return <p className="fh-micro">Nenhum.</p>
   }
@@ -360,6 +398,8 @@ function JobList({ jobs, muted }: { jobs: JobRow[]; muted?: boolean }) {
     <ul className="flex flex-col">
       {jobs.map((j) => {
         const price = j.final_price ?? j.quoted_price
+        const session = sessionLabels.get(j.id)
+        const tag = jobStatusTag(j.status, j.deposit_kept)
         return (
           <li key={j.id} className="border-b border-fh-subtle py-fh-3">
             <Link
@@ -368,7 +408,12 @@ function JobList({ jobs, muted }: { jobs: JobRow[]; muted?: boolean }) {
             >
               <div className="flex items-baseline justify-between gap-fh-3">
                 <span className="flex items-center gap-fh-2 min-w-0">
-                  <Badge variant={j.status}>{STATUS_LABELS[j.status]}</Badge>
+                  <Badge variant={tag.variant}>{tag.label}</Badge>
+                  {tag.depositLost && (
+                    <span className="fh-tnum whitespace-nowrap">
+                      {formatBRL(j.deposit_amount)}
+                    </span>
+                  )}
                   {j.body_region && <span className="truncate">{j.body_region}</span>}
                 </span>
                 <span className="fh-micro fh-tnum whitespace-nowrap">
@@ -384,7 +429,15 @@ function JobList({ jobs, muted }: { jobs: JobRow[]; muted?: boolean }) {
                 {capitalize(j.artist)}
               </div>
               <div className="flex items-baseline justify-between gap-fh-3 mt-fh-1">
-                <span className="fh-micro truncate">{truncate(j.description)}</span>
+                <span className="fh-micro truncate">
+                  {session && (
+                    <span className="fh-tnum">
+                      <span className="sr-only">Sessão </span>
+                      {session} ·{' '}
+                    </span>
+                  )}
+                  {truncate(j.description)}
+                </span>
                 <span className="fh-micro whitespace-nowrap">
                   {formatRelativeTime(j.created_at)}
                 </span>
